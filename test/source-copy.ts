@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { cp, mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readdir, rename, symlink, writeFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 
 export async function linkDependencies(root: string) {
@@ -31,18 +31,23 @@ export async function copySource(root: string) {
   })
   await linkDependencies(root)
   const config = join(root, 'vite.config.ts')
-  // Optimize on page requests, not fixture boot.
-  // This config is immutable after boot: ignore stale native events replayed from the initial copy.
-  const replace = (text: string, from: string, to: string) => {
-    if (!text.includes(from)) throw new Error(`vite.config.ts no longer contains ${from}`)
-    return text.replace(from, to)
-  }
+  await rename(config, join(root, 'vite.config.source.ts'))
   await writeFile(
     config,
-    replace(
-      await readFile(config, 'utf8'),
-      'export default defineConfig({',
-      "export default defineConfig({ cacheDir: '.vite-cache', optimizeDeps: { entries: [] }, server: { watch: { ignored: [(file) => file === fileURLToPath(import.meta.url)] } },",
-    ),
+    `import { fileURLToPath } from 'node:url'
+import { mergeConfig } from 'vite-plus'
+import base from './vite.config.source.ts'
+
+// Ignore stale native events from the initial copy of these immutable configs.
+const files = ['vite.config.ts', 'vite.config.source.ts'].map((file) =>
+  fileURLToPath(new URL(file, import.meta.url)),
+)
+const config = mergeConfig(base, {
+  cacheDir: '.vite-cache',
+  server: { watch: { ignored: [(file: string) => files.includes(file)] } },
+})
+// Replace entries instead of merging them: optimize on page requests, not at fixture boot.
+export default { ...config, optimizeDeps: { ...config.optimizeDeps, entries: [] } }
+`,
   )
 }
