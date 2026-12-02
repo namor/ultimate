@@ -80,7 +80,7 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   cleanup.push(() => server.close())
   server.host.faux!.setResponses([
     fauxAssistantMessage(
-      '[Open report](file:///not-a-real-directory/report.md) · [Open reference][report]\n\n[report]: file:///not-a-real-directory/report.md\n\n[Other file](file:///tmp/plain.txt) · [Remote file](file://elsewhere/report.md)',
+      '[Open report](file:///not-a-real-directory/report.md) · [Open summary][report]\n\n[report]: file:///not-a-real-directory/report.md#summary\n\n[Other file](file:///tmp/plain.txt) · [Remote file](file://elsewhere/report.md)',
     ),
   ])
   const id = (
@@ -113,7 +113,7 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   await page.goto(`${server.url}/?conversation=${id}`)
   const chat = page.locator('#app')
   const chatLink = chat.getByRole('button', { name: 'Open report', exact: true })
-  const reference = chat.getByRole('button', { name: 'Open reference', exact: true })
+  const summaryLink = chat.getByRole('button', { name: 'Open summary', exact: true })
   await page
     .locator('[data-ui="composer"] label[aria-label="Attach files"] input:enabled')
     .waitFor({ state: 'attached' })
@@ -122,6 +122,8 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   expect(await page.getByText('Other file [blocked]', { exact: false }).count()).toBeGreaterThan(0)
   expect(await page.getByText('Remote file [blocked]', { exact: false }).count()).toBeGreaterThan(0)
   const dialog = page.getByRole('dialog')
+  const hint = dialog.getByRole('heading', { name: 'report.md', exact: true })
+  await hint.waitFor()
   expect(await dialog.innerText()).toContain('cannot read it from the link alone')
   async function select(path: string) {
     const chooser = page.waitForEvent('filechooser')
@@ -201,8 +203,12 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   await dialog.getByRole('button', { name: 'Close', exact: true }).click()
   await dialog.waitFor({ state: 'hidden' })
   expect(await page.locator('[data-ui="composer"] [data-ui="file-chip"]').count()).toBe(0)
-  await reference.click()
+  await summaryLink.click()
+  await hint.waitFor()
+  expect(await dialog.innerText()).toContain('cannot read it from the link alone')
   expect(await dialog.innerText()).not.toContain('Synthetic report')
+  expect(await dialog.locator('input[type=file]').inputValue()).toBe('')
+  expect(await dialog.innerText()).not.toContain('not-a-real-directory')
   await select(otherFile)
   await dialog.getByRole('heading', { name: 'Other passage 1', exact: true }).waitFor()
   expect(await top()).toBe(0)
