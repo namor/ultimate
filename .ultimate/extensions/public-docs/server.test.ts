@@ -227,8 +227,13 @@ await test('Exa tells the caller to remove a fragment without looking up or send
   const dnsMock = lookup(t)
   const requests = http(t, exa, { content: [{ type: 'text', text: 'Public page' }] })
   const url = 'https://docs.example.org/guide'
-  for (const fragment of ['#section', '#']) {
-    assert.deepEqual(await run(1, { urls: [url + fragment] }), {
+  for (const withFragment of [
+    `${url}#section`,
+    `${url}#`,
+    'https://docs.example.org#api@v2',
+    'https://docs.example.org/#api@v2',
+  ]) {
+    assert.deepEqual(await run(1, { urls: [withFragment] }), {
       isError: true,
       output: [
         {
@@ -273,6 +278,7 @@ await test('public URL guard rejects unsafe URLs and every nonpublic DNS answer 
         'https://8.8.8.8',
         'https://user:pass@docs.example.org',
         'https://@docs.example.org',
+        'https://@docs.example.org#api@v2',
         'https://docs.example.org:8443/',
         'file:///etc/passwd',
       ].map((url) => ({ url, noDns: true })),

@@ -46,13 +46,14 @@ export async function checkPublicUrls(urls: string[], signal: AbortSignal) {
     signal.throwIfAborted()
     const url = new URL(value)
     const host = url.hostname
+    const [withoutFragment] = value.split('#', 1)
     if (
       !/^https?:\/\//i.test(value) ||
       !['http:', 'https:'].includes(url.protocol) ||
       value.includes('\\') ||
       url.username ||
       url.password ||
-      value.split('/')[2]?.includes('@') ||
+      withoutFragment.split('/')[2]?.includes('@') ||
       url.port ||
       isIP(host.replace(/^\[|\]$/g, '')) ||
       !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
