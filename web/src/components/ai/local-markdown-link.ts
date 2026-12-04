@@ -14,8 +14,9 @@ export function localMarkdownName(marker: string) {
 type Node = { type: string; url?: string; identifier?: string; children?: Node[] }
 
 function markerOf(url: string) {
-  if (!/^file:\/\/\/[^/?#\\][^?#\\]*$/iu.test(url)) return undefined
-  const name = localMarkdownName(prefix + url.slice(url.lastIndexOf('/') + 1))
+  const [path] = url.split('#', 1)
+  if (!/^file:\/\/\/[^/?#\\][^?#\\]*$/iu.test(path)) return undefined
+  const name = localMarkdownName(prefix + path.slice(path.lastIndexOf('/') + 1))
   return name ? prefix + encodeURIComponent(name) : undefined
 }
 

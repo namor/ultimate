@@ -223,6 +223,37 @@ await test('user abort settles a pending initialize after a completed wrong-id H
   assert.deepEqual(unhandled, [])
 })
 
+await test('Exa tells the caller to remove a fragment without looking up or sending the URL', async (t) => {
+  const dnsMock = lookup(t)
+  const requests = http(t, exa, { content: [{ type: 'text', text: 'Public page' }] })
+  const url = 'https://docs.example.org/guide'
+  for (const withFragment of [
+    `${url}#section`,
+    `${url}#`,
+    'https://docs.example.org#api@v2',
+    'https://docs.example.org/#api@v2',
+  ]) {
+    assert.deepEqual(await run(1, { urls: [withFragment] }), {
+      isError: true,
+      output: [
+        {
+          type: 'text',
+          text: 'Exa fetch does not accept URL fragments. Remove the #fragment and retry.',
+        },
+      ],
+    })
+  }
+  assert.equal(dnsMock.mock.callCount(), 0)
+  assert.equal(requests.length, 0)
+  assert.deepEqual(await run(1, { urls: [url] }), {
+    output: [{ type: 'text', text: 'Public page' }],
+  })
+  assert.deepEqual(requests[2].rpc?.params, {
+    name: 'web_fetch_exa',
+    arguments: { urls: [url], maxCharacters: 3000 },
+  })
+})
+
 await test('public URL guard rejects unsafe URLs and every nonpublic DNS answer before any Exa request', async (t) => {
   const cases: { url: string; addresses?: string[] | Error; allowed?: boolean; noDns?: boolean }[] =
     [
@@ -247,8 +278,7 @@ await test('public URL guard rejects unsafe URLs and every nonpublic DNS answer 
         'https://8.8.8.8',
         'https://user:pass@docs.example.org',
         'https://@docs.example.org',
-        'https://docs.example.org/#section',
-        'https://docs.example.org/#',
+        'https://@docs.example.org#api@v2',
         'https://docs.example.org:8443/',
         'file:///etc/passwd',
       ].map((url) => ({ url, noDns: true })),
