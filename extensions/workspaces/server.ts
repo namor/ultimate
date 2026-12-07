@@ -649,7 +649,8 @@ export default function workspaceExtension(host: ExtensionHost) {
                 minLength: 1,
                 maxLength: 72,
                 pattern: '^[^\\r\\n]*\\S[^\\r\\n]*$',
-                description: 'Public PR title. Name the behavior change.',
+                description:
+                  'Public PR title. Name the behavior change with an imperative verb and sentence case. Keep required prefixes and user-supplied titles.',
               }),
               body: str({
                 minLength: 1,
