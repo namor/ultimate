@@ -21,18 +21,16 @@ import {
 import type { Position } from './preferences.ts'
 
 const id = 'markdown-viewer.open'
-const pickerId = 'markdown-viewer-file'
-
-function pickFile() {
-  document.querySelector<HTMLInputElement>(`#${pickerId}`)?.click()
-}
+let chatInput: HTMLInputElement | undefined
 
 const MarkdownLink: LinkRenderer = (props) => (
   <Show when={localMarkdownName(props.href)} fallback={props.core}>
     <Button
       class="inline h-auto rounded-none p-0 align-baseline text-[length:inherit] [font-weight:inherit] whitespace-normal text-brand underline underline-offset-2 hover:no-underline"
       onClick={(event) => {
-        if (event.isTrusted && writerNow() === 'person') pickFile()
+        if (event.isTrusted && writerNow() === 'person' && chatInput?.isConnected) {
+          chatInput.click()
+        }
       }}
       size={null}
       variant={null}
@@ -68,19 +66,36 @@ type ChosenFile = { key?: string; name: string; text: string }
 function MarkdownPicker(props: {
   disabled?: boolean
   choose: (file: File) => void | Promise<void>
+  inputRef: (input: HTMLInputElement) => void
 }) {
   return (
     <input
       accept=".md"
       disabled={props.disabled}
       hidden
-      id={pickerId}
       onChange={(event) => {
         const file = event.currentTarget.files?.[0]
         event.currentTarget.value = ''
         if (file && event.currentTarget.isConnected) return props.choose(file)
       }}
+      ref={(input) => props.inputRef(input)}
       type="file"
+    />
+  )
+}
+
+function ChatPicker(props: { choose: (file: File) => void }) {
+  let input: HTMLInputElement | undefined
+  onCleanup(() => {
+    if (chatInput === input) chatInput = undefined
+  })
+  return (
+    <MarkdownPicker
+      choose={props.choose}
+      inputRef={(element) => {
+        input = element
+        chatInput = element
+      }}
     />
   )
 }
@@ -90,6 +105,7 @@ function ViewerBody(props: {
   takeInitialFile: () => File | undefined
   toggle: () => void
 }) {
+  let input: HTMLInputElement | undefined
   let scroll!: HTMLDivElement
   let position = fromTop
   let anchors: NodeListOf<HTMLElement> | undefined
@@ -100,6 +116,7 @@ function ViewerBody(props: {
   const [error, setError] = createSignal<string>()
 
   onCleanup(() => {
+    input = undefined
     disposed = true
   })
 
@@ -176,7 +193,9 @@ function ViewerBody(props: {
         <Button
           data-agent-confirm="Choose a file in the system picker"
           disabled={pending()}
-          onClick={pickFile}
+          onClick={() => {
+            if (input?.isConnected) input.click()
+          }}
           size="sm"
           variant="outline"
         >
@@ -195,7 +214,13 @@ function ViewerBody(props: {
         >
           {props.expanded ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
         </Button>
-        <MarkdownPicker choose={choose} disabled={pending()} />
+        <MarkdownPicker
+          choose={choose}
+          disabled={pending()}
+          inputRef={(element) => {
+            input = element
+          }}
+        />
       </header>
       <section
         aria-label="Markdown document"
@@ -271,7 +296,7 @@ function ViewerSession() {
       }}
     >
       <Show when={!open()}>
-        <MarkdownPicker
+        <ChatPicker
           choose={(file) => {
             initialFile = file
             setOpen(true)
