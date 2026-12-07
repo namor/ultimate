@@ -1,5 +1,5 @@
 import { FileText, FolderOpen, Maximize2, Minimize2 } from '@lucide/solid'
-import { createEffect, createSignal, For, onSettled, Show } from 'solid-js'
+import { createEffect, createSignal, For, onCleanup, onSettled, Show } from 'solid-js'
 import { localMarkdownName } from '@/components/ai/local-markdown-link'
 import { Button } from '@/components/ui/button.solid.tsx'
 import {
@@ -8,7 +8,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog.solid.tsx'
-import { defineWebExtension, useConversationId, useDialog } from '@/sdk/solid'
+import { defineWebExtension, useConversationId, useDialog, writerNow } from '@/sdk/solid'
 import type { LinkRenderer } from '@/sdk/solid'
 import { DocumentView } from './document.solid.tsx'
 import {
@@ -21,28 +21,24 @@ import {
 import type { Position } from './preferences.ts'
 
 const id = 'markdown-viewer.open'
-let requestedName: string | undefined
+let chatInput: HTMLInputElement | undefined
 
-const MarkdownLink: LinkRenderer = (props) => {
-  const [, setOpen] = useDialog(id)
-  return (
-    <Show when={localMarkdownName(props.href)} fallback={props.core}>
-      {(name) => (
-        <Button
-          class="inline h-auto rounded-none p-0 align-baseline text-[length:inherit] [font-weight:inherit] whitespace-normal text-brand underline underline-offset-2 hover:no-underline"
-          onClick={() => {
-            requestedName = name()
-            setOpen(true)
-          }}
-          size={null}
-          variant={null}
-        >
-          {props.children}
-        </Button>
-      )}
-    </Show>
-  )
-}
+const MarkdownLink: LinkRenderer = (props) => (
+  <Show when={localMarkdownName(props.href)} fallback={props.core}>
+    <Button
+      class="inline h-auto rounded-none p-0 align-baseline text-[length:inherit] [font-weight:inherit] whitespace-normal text-brand underline underline-offset-2 hover:no-underline"
+      onClick={(event) => {
+        if (event.isTrusted && writerNow() === 'person' && chatInput?.isConnected) {
+          chatInput.click()
+        }
+      }}
+      size={null}
+      variant={null}
+    >
+      {props.children}
+    </Button>
+  </Show>
+)
 
 const fromTop: Position = { block: 0, fraction: 0, end: false }
 
@@ -67,15 +63,62 @@ function passage(scroller: HTMLElement, blocks: NodeListOf<HTMLElement> | undefi
 
 type ChosenFile = { key?: string; name: string; text: string }
 
-function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => void }) {
-  let input!: HTMLInputElement
+function MarkdownPicker(props: {
+  disabled?: boolean
+  choose: (file: File) => void | Promise<void>
+  inputRef: (input: HTMLInputElement) => void
+}) {
+  return (
+    <input
+      accept=".md"
+      disabled={props.disabled}
+      hidden
+      onChange={(event) => {
+        const file = event.currentTarget.files?.[0]
+        event.currentTarget.value = ''
+        if (file && event.currentTarget.isConnected) return props.choose(file)
+      }}
+      ref={(input) => props.inputRef(input)}
+      type="file"
+    />
+  )
+}
+
+function ChatPicker(props: { choose: (file: File) => void }) {
+  let input: HTMLInputElement | undefined
+  onCleanup(() => {
+    if (chatInput === input) chatInput = undefined
+  })
+  return (
+    <MarkdownPicker
+      choose={props.choose}
+      inputRef={(element) => {
+        input = element
+        chatInput = element
+      }}
+    />
+  )
+}
+
+function ViewerBody(props: {
+  expanded: boolean
+  takeInitialFile: () => File | undefined
+  toggle: () => void
+}) {
+  let input: HTMLInputElement | undefined
   let scroll!: HTMLDivElement
   let position = fromTop
   let anchors: NodeListOf<HTMLElement> | undefined
   let shown: ChosenFile | undefined
+  let disposed = false
   const [file, setFile] = createSignal<ChosenFile>()
   const [pending, setPending] = createSignal(false)
   const [error, setError] = createSignal<string>()
+
+  onCleanup(() => {
+    input = undefined
+    disposed = true
+  })
 
   function remember() {
     position = passage(scroll, anchors)
@@ -86,6 +129,8 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
   }
 
   onSettled(() => {
+    const initial = props.takeInitialFile()
+    if (initial) void choose(initial)
     window.addEventListener('pagehide', save)
     return () => {
       window.removeEventListener('pagehide', save)
@@ -117,10 +162,7 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
     },
   )
 
-  async function choose(event: Event & { currentTarget: HTMLInputElement }) {
-    const chosen = event.currentTarget.files?.[0]
-    event.currentTarget.value = ''
-    if (!chosen) return
+  async function choose(chosen: File) {
     setError(undefined)
     if (!/\.md$/i.test(chosen.name) || chosen.size > 512 * 1024) {
       setError('Choose a .md file no larger than 512 KB.')
@@ -129,13 +171,15 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
     setPending(true)
     try {
       const text = await chosen.text()
+      if (disposed) return
       const key = await fileKey(chosen, text)
+      if (disposed) return
       remember()
       setFile({ key, name: chosen.name, text })
     } catch {
-      setError('Could not read this file. Choose it again or select another file.')
+      if (!disposed) setError('Could not read this file. Choose it again or select another file.')
     } finally {
-      setPending(false)
+      if (!disposed) setPending(false)
     }
   }
 
@@ -143,13 +187,15 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
     <>
       <header class="flex min-w-0 items-center gap-3 border-b border-border px-4 py-3 pr-12">
         <FileText aria-hidden="true" class="size-4 shrink-0 text-muted-foreground" />
-        <DialogTitle class="min-w-0 flex-1 truncate text-sm" title={file()?.name ?? props.hint}>
-          {file()?.name ?? props.hint ?? 'Markdown viewer'}
+        <DialogTitle class="min-w-0 flex-1 truncate text-sm" title={file()?.name}>
+          {file()?.name ?? 'Markdown viewer'}
         </DialogTitle>
         <Button
           data-agent-confirm="Choose a file in the system picker"
           disabled={pending()}
-          onClick={() => input.click()}
+          onClick={() => {
+            if (input?.isConnected) input.click()
+          }}
           size="sm"
           variant="outline"
         >
@@ -168,7 +214,13 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
         >
           {props.expanded ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
         </Button>
-        <input accept=".md" hidden onChange={choose} ref={input} type="file" />
+        <MarkdownPicker
+          choose={choose}
+          disabled={pending()}
+          inputRef={(element) => {
+            input = element
+          }}
+        />
       </header>
       <section
         aria-label="Markdown document"
@@ -180,9 +232,7 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
         <DialogDescription class={file() ? 'sr-only' : 'text-sm text-muted-foreground'}>
           {file()
             ? 'Read-only Markdown preview.'
-            : props.hint
-              ? 'Choose the local Markdown file to open. Ultimate cannot read it from the link alone.'
-              : 'Choose a local Markdown file. It stays in this browser.'}
+            : 'Choose a local Markdown file. It stays in this browser.'}
         </DialogDescription>
         <Show when={error()}>
           <p class="my-2 text-sm text-error" role="alert">
@@ -207,10 +257,21 @@ function ViewerBody(props: { expanded: boolean; hint?: string; toggle: () => voi
   )
 }
 
-function Viewer() {
+function ViewerSession() {
   const [open, setOpen] = useDialog(id)
-  const conversationId = useConversationId()
   const [expanded, setExpanded] = createSignal(readPreference('size') === 'expanded')
+  let initialFile: File | undefined
+
+  function takeInitialFile() {
+    const file = initialFile
+    initialFile = undefined
+    return file
+  }
+
+  onCleanup(() => {
+    initialFile = undefined
+  })
+
   function toggle() {
     const next = !expanded()
     setExpanded(next)
@@ -230,10 +291,18 @@ function Viewer() {
     <Dialog
       open={open()}
       onOpenChange={(next) => {
-        if (!next) requestedName = undefined
+        if (!next) initialFile = undefined
         setOpen(next)
       }}
     >
+      <Show when={!open()}>
+        <ChatPicker
+          choose={(file) => {
+            initialFile = file
+            setOpen(true)
+          }}
+        />
+      </Show>
       <DialogContent
         class={
           expanded()
@@ -243,25 +312,21 @@ function Viewer() {
         data-markdown-viewer
         data-resume-exclude
       >
-        <For each={open() ? [conversationId()] : []}>
-          {() => <ViewerBody expanded={expanded()} hint={requestedName} toggle={toggle} />}
-        </For>
+        <Show when={open()}>
+          <ViewerBody expanded={expanded()} takeInitialFile={takeInitialFile} toggle={toggle} />
+        </Show>
       </DialogContent>
     </Dialog>
   )
 }
 
+function Viewer() {
+  const conversationId = useConversationId()
+  return <For each={[conversationId()]}>{() => <ViewerSession />}</For>
+}
+
 export default defineWebExtension({
-  commands: [
-    {
-      id,
-      title: 'Open Markdown file…',
-      run: ({ open }) => {
-        requestedName = undefined
-        open(id)
-      },
-    },
-  ],
+  commands: [{ id, title: 'Open Markdown file…', run: ({ open }) => open(id) }],
   link: MarkdownLink,
   slots: { overlay: Viewer },
 })
