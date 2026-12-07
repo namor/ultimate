@@ -44,12 +44,14 @@ import {
 } from './lander.ts'
 import { observePullOutcome } from './advance.ts'
 import { deliverySettings } from './delivery-settings.ts'
+import { acceptanceReceipt } from './acceptance-review.ts'
 import { supersedes } from './delivery.ts'
 import { continuationTask, follow, resolveContinuations } from './continuation.ts'
 import type { DeliveryRisk } from './delivery.ts'
 import type { PullRequestCopy } from './pull-request.ts'
 import type {
   LandResult,
+  QueueEntry,
   SubmitResult,
   WorkspaceIndex,
   WorkspaceDisk,
@@ -928,7 +930,8 @@ export function workspaces(host: Host) {
     context: Context,
     assessment?: {
       risk: DeliveryRisk
-      review: string
+      review?: string
+      acceptanceReview?: number
       reviewedTree?: string
       pullRequest?: PullRequestCopy
     },
@@ -948,16 +951,11 @@ export function workspaces(host: Host) {
     if ((await git(workspace.path, 'symbolic-ref', '--short', 'HEAD')) !== workspace.branch)
       throw new Error('Workspace branch changed')
     const tip = await git(workspace.path, 'rev-parse', 'HEAD')
-    const reviewedTree =
-      assessment?.reviewedTree ?? (await git(workspace.path, 'rev-parse', 'HEAD^{tree}'))
+    const tipTree = await git(workspace.path, 'rev-parse', `${tip}^{tree}`)
+    const reviewedTree = assessment?.reviewedTree ?? tipTree
     if (!/^[a-f0-9]{40}$/.test(reviewedTree)) throw new Error('Expected a reviewed Git tree SHA')
     const delivery = await deliverySettings(host.userHome, workspace.source)
-    if (
-      delivery &&
-      !process.env.ULTIMATE_PREVIEW_BRANCH &&
-      (!assessment || !assessment.review.trim())
-    )
-      throw new Error('PR delivery requires risk and independent final-review evidence')
+    const deliveryConfig = process.env.ULTIMATE_PREVIEW_BRANCH ? undefined : delivery
     const path = await landerPath(host.home, workspace.source, await host.projectSettings())
     const subject = await host.need(ConversationsApi).subject(id, context)
     const result = await host.harness().commit(async (tx) => {
@@ -971,18 +969,55 @@ export function workspaces(host: Host) {
       const { source, target, continuation } = index.items[String(id)]
       if (continuation?.key !== continueFrom)
         throw new Error('Continuation changed; inspect workspace status first')
+      const replacing = { conversationId: id, target }
+      const sameTip = index.queue.filter((item) => item.conversationId === id && item.tip === tip)
+      const runtimeRefresh = (item: QueueEntry) =>
+        item.delivery?.cause === 'runtime' && supersedes(item, replacing)
+      const queued = sameTip.find((item) => !runtimeRefresh(item))
+      const integrationReview = queued?.delivery?.stage === 'review' ? queued.delivery : undefined
+      const legacyRefresh =
+        !queued &&
+        deliveryConfig &&
+        sameTip.some((item) => {
+          const saved = item.delivery?.settings
+          return (
+            item.acceptanceReview === undefined &&
+            runtimeRefresh(item) &&
+            saved?.repository.toLowerCase() === deliveryConfig.repository.toLowerCase() &&
+            saved.base === deliveryConfig.base &&
+            saved.remote === deliveryConfig.remote
+          )
+        })
+      const receiptTree =
+        queued && queued.acceptanceReview !== undefined
+          ? integrationReview?.tree
+          : !queued && deliveryConfig && !legacyRefresh
+            ? tipTree
+            : undefined
+      let acceptanceReview: QueueEntry['acceptanceReview']
+      let checked: QueueEntry['assessment']
+      if (receiptTree) {
+        if (!assessment || assessment.acceptanceReview === undefined)
+          throw new Error('PR delivery requires risk and an acceptanceReview entry ID')
+        if (assessment.reviewedTree !== undefined && assessment.reviewedTree !== receiptTree)
+          throw new Error('reviewedTree does not match the candidate tree')
+        const receipt = await acceptanceReceipt(tx, id, assessment.acceptanceReview, receiptTree)
+        acceptanceReview = receipt.acceptanceReview
+        checked = { risk: assessment.risk, review: receipt.review, reviewedTree: receiptTree }
+      } else if (assessment?.review !== undefined) {
+        checked = { risk: assessment.risk, review: assessment.review, reviewedTree }
+      }
+      if ((integrationReview || legacyRefresh) && deliveryConfig && !checked?.review.trim())
+        throw new Error('Legacy PR recovery requires risk and independent final-review evidence')
+      if (integrationReview && checked && checked.reviewedTree !== integrationReview.tree)
+        throw new Error('Review does not cover the integration candidate tree')
+      if (checked && assessment?.pullRequest) checked.pullRequest = assessment.pullRequest
+
       const idleReadBeforeWrites = await landerIdle(tx, index, source)
       const lander = await ensureLanderBeforeWrites(tx, index, source, target, path)
-      const queued = index.queue.find(
-        (item) =>
-          item.conversationId === id &&
-          item.tip === tip &&
-          !(item.delivery?.cause === 'runtime' && supersedes(item, { conversationId: id, target })),
-      )
-      if (queued?.delivery?.stage === 'review' && assessment) {
-        if (reviewedTree !== queued.delivery.tree)
-          throw new Error('Review does not cover the integration candidate tree')
-        queued.assessment = { ...assessment, reviewedTree }
+      if (queued?.delivery?.stage === 'review' && checked) {
+        if (acceptanceReview !== undefined) queued.acceptanceReview = acceptanceReview
+        queued.assessment = checked
         delete queued.delivery.pullRequest
         Object.assign(queued.delivery, queued.assessment)
         queued.delivery.stage = 'publish'
@@ -994,7 +1029,7 @@ export function workspaces(host: Host) {
       }
       const newId = `${id}-${tip.slice(0, 7)}-${Date.now().toString(36)}`
       for (const old of index.queue)
-        if (!queued && supersedes(old, { conversationId: id, target })) {
+        if (!queued && supersedes(old, replacing)) {
           index.results[old.id] = {
             outcome: 'failed',
             reason: `Superseded by ${newId}; ${old.delivery?.pr ? 'its PR is closed' : 'nothing was published'}`,
@@ -1031,10 +1066,9 @@ export function workspaces(host: Host) {
         tip,
         at,
         divergence,
-        ...(assessment ? { assessment: { ...assessment, reviewedTree } } : {}),
-        ...(delivery !== undefined && !process.env.ULTIMATE_PREVIEW_BRANCH
-          ? { deliveryConfig: delivery }
-          : {}),
+        ...(checked ? { assessment: checked } : {}),
+        ...(acceptanceReview !== undefined ? { acceptanceReview } : {}),
+        ...(deliveryConfig !== undefined ? { deliveryConfig } : {}),
         state: 'queued' as const,
         ...(subject ? { subject } : {}),
         steps: [],
