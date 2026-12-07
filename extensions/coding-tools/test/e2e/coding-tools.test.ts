@@ -4,7 +4,7 @@ import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/provid
 import { expect, it, vi } from 'vitest'
 import { context } from '../../../../server/harness.ts'
 import { sweepEarlierProcesses } from '../../background.ts'
-import { fauxServer, temp, removeTemp, until } from '../../../../test/helpers.ts'
+import { fauxServer, post, temp, removeTemp, until } from '../../../../test/helpers.ts'
 
 it("runs foreground and background commands without the host's NODE_ENV", async () => {
   vi.stubEnv('NODE_ENV', 'development')
@@ -49,6 +49,12 @@ it('stops default bash at the tripwire, kills its process, and preserves explici
     userHome: directory,
   })
   try {
+    expect(
+      await post(server, '/api/extensions/coding-tools/actions/cancel', {
+        args: { callId: 'not-running' },
+        conversationId: server.root.id,
+      }),
+    ).toMatchObject({ status: 500, data: { error: 'That bash call is not running' } })
     const pidFile = join(directory, 'pid')
     // The command touches this only if sleep ran to completion. It replaced a wall-clock bound on the
     // whole turn, which failed a loaded lander (6.8 s against 4 s) although the tripwire fired.
