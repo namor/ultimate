@@ -2,7 +2,7 @@ import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { chromium, type Locator } from 'playwright-core'
+import { chromium, type FileChooser, type Locator } from 'playwright-core'
 import { afterEach, expect, it } from 'vitest'
 import { browserBinary } from '../../extensions/browser/server.ts'
 import { context } from '../../server/harness.ts'
@@ -100,6 +100,8 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   })
   cleanup.push(() => browser.close())
   const page = await browser.newPage()
+  const choosers: FileChooser[] = []
+  page.on('filechooser', (chooser) => choosers.push(chooser))
   const requests: string[] = []
   page.on('request', (request) => {
     const url = new URL(request.url())
@@ -117,21 +119,35 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   await page
     .locator('[data-ui="composer"] label[aria-label="Attach files"] input:enabled')
     .waitFor({ state: 'attached' })
-  await page.getByText('Show the report link.', { exact: true }).waitFor()
-  await chatLink.click()
-  expect(await page.getByText('Other file [blocked]', { exact: false }).count()).toBeGreaterThan(0)
-  expect(await page.getByText('Remote file [blocked]', { exact: false }).count()).toBeGreaterThan(0)
+  const transcript = page.getByText('Show the report link.', { exact: true })
+  await transcript.waitFor()
   const dialog = page.getByRole('dialog')
-  const hint = dialog.getByRole('heading', { name: 'report.md', exact: true })
-  await hint.waitFor()
-  expect(await dialog.innerText()).toContain('cannot read it from the link alone')
+  async function pickFromLink(link: Locator) {
+    const before = choosers.length
+    await link.click()
+    await expect
+      .poll(async () => (await dialog.isVisible()) || choosers.length > before, {
+        message: 'A trusted chat link click should request the file chooser',
+        timeout: 1000,
+      })
+      .toBe(true)
+    expect(await dialog.isVisible(), 'The chat link must not open an empty viewer').toBe(false)
+    expect(choosers.length - before, 'The chat link should open exactly one file chooser').toBe(1)
+    return choosers[before]
+  }
   async function select(path: string) {
     const chooser = page.waitForEvent('filechooser')
     await dialog.getByRole('button', { name: 'Choose file' }).click()
     await (await chooser).setFiles(path)
   }
-  await select(file)
+  expect(await dialog.isVisible()).toBe(false)
+  expect(choosers).toHaveLength(0)
+  const chooser = await pickFromLink(chatLink)
+  expect(await page.getByText('Other file [blocked]', { exact: false }).count()).toBeGreaterThan(0)
+  expect(await page.getByText('Remote file [blocked]', { exact: false }).count()).toBeGreaterThan(0)
+  await chooser.setFiles(file)
   await dialog.getByRole('heading', { name: 'Synthetic report' }).waitFor()
+  expect(choosers).toHaveLength(1)
   expect(await dialog.locator('figure').first().innerText()).toMatch(
     /Mermaid diagram.*Start.*▶.*Done/s,
   )
@@ -203,14 +219,18 @@ it('opens a local Markdown chat link only through the chooser and renders the se
   await dialog.getByRole('button', { name: 'Close', exact: true }).click()
   await dialog.waitFor({ state: 'hidden' })
   expect(await page.locator('[data-ui="composer"] [data-ui="file-chip"]').count()).toBe(0)
-  await summaryLink.click()
-  await hint.waitFor()
-  expect(await dialog.innerText()).toContain('cannot read it from the link alone')
+  await chatLink.dispatchEvent('click')
+  expect(choosers).toHaveLength(1)
+  expect(await dialog.isVisible()).toBe(false)
+  const canceledPicker = await pickFromLink(summaryLink)
+  await canceledPicker.element().dispatchEvent('cancel')
+  expect(await dialog.isVisible()).toBe(false)
+  expect(await transcript.isVisible()).toBe(true)
+  await (await pickFromLink(summaryLink)).setFiles(otherFile)
+  await dialog.getByRole('heading', { name: 'Other passage 1', exact: true }).waitFor()
   expect(await dialog.innerText()).not.toContain('Synthetic report')
   expect(await dialog.locator('input[type=file]').inputValue()).toBe('')
   expect(await dialog.innerText()).not.toContain('not-a-real-directory')
-  await select(otherFile)
-  await dialog.getByRole('heading', { name: 'Other passage 1', exact: true }).waitFor()
   expect(await top()).toBe(0)
   await select(file)
   await dialog.getByRole('heading', { name: 'Synthetic report' }).waitFor()
@@ -261,10 +281,9 @@ it('opens a local Markdown chat link only through the chooser and renders the se
     /report\.md|private-second-fixture|synthetic section|not-a-real-directory/,
   )
   expect(persisted.find(([key]) => key.endsWith('.positions'))?.[1]).toMatch(/[a-f0-9]{64}/)
-  await chatLink.click()
-  expect(await restore.isVisible()).toBe(true)
-  await select(file)
+  await (await pickFromLink(chatLink)).setFiles(file)
   await dialog.getByRole('heading', { name: 'Synthetic report' }).waitFor()
+  expect(await restore.isVisible()).toBe(true)
   expect(await visible('Report after the table')).toBe(true)
   expect(requests).toEqual([])
 })
