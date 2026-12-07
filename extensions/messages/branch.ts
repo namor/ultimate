@@ -27,7 +27,14 @@ export const branchTool = (host: ExtensionHost) =>
       "Start a lineage branch. Its answer returns to you as a reply. Give it a title: one short line naming the work (at most 60 characters), shown in the sidebar and the tally until its summary renames it; without one, the prompt's first 80 characters name it. family names a model family the coordinator runs on instead of its own.",
     parameters: obj({
       prompt: str({ minLength: 1 }),
-      title: opt(str({ minLength: 1, maxLength: 60 })),
+      title: opt(
+        str({
+          minLength: 1,
+          maxLength: 60,
+          description:
+            'Name the requested work. Start with an imperative verb and use sentence case, unless the user supplied a title.',
+        }),
+      ),
       root: opt(num()),
       family: opt(str({ minLength: 1 })),
       isolated: opt(bool()),
