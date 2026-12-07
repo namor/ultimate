@@ -16,6 +16,23 @@ import { SubmissionLanded } from '../../api.ts'
 import workspaceExtension, { actions } from '../../server.ts'
 import { Workspaces, workspaces } from '../../workspaces.ts'
 
+const settings = {
+  repository: 'example/my-app',
+  remote: 'origin',
+  base: 'main',
+  checks: ['test -f change.txt'],
+  requiredChecks: ['verify'],
+}
+
+async function configureDelivery(directory: string, projectRoot: string, repository: string) {
+  const personal = join(directory, '.ultimate')
+  await mkdir(personal, { recursive: true })
+  await writeFile(
+    join(personal, 'settings.json'),
+    JSON.stringify({ delivery: { [projectRoot]: { ...settings, repository } } }),
+  )
+}
+
 const openedHosts: OpenHost[] = []
 afterEach(async () => {
   for (const opened of openedHosts.splice(0)) await opened.close()
@@ -95,8 +112,9 @@ async function fixture() {
   }
 }
 
-async function resubmit(mergeIntent: boolean, runtimeChanged = false) {
-  const { harness, service, id, workspace, commit, tree, conversation } = await fixture()
+async function blockedDelivery(mergeIntent: boolean, runtimeChanged = false) {
+  const { harness, service, id, workspace, commit, tree, conversation, directory, projectRoot } =
+    await fixture()
   const other = await conversation()
   const { id: oldId } = await service.submit(id, 'None', context)
   await harness.commit(async (tx) => {
@@ -106,13 +124,7 @@ async function resubmit(mergeIntent: boolean, runtimeChanged = false) {
     index.queue.push({ ...entry, id: 'unrelated', conversationId: other.id, at, state: 'queued' })
     entry.state = 'waiting'
     entry.delivery = {
-      settings: {
-        repository: 'example/my-app',
-        remote: 'origin',
-        base: 'main',
-        checks: ['verify'],
-        requiredChecks: ['verify'],
-      },
+      settings,
       risk: 'high',
       review: 'first tip review',
       baseline: workspace.base,
@@ -140,13 +152,16 @@ async function resubmit(mergeIntent: boolean, runtimeChanged = false) {
     review: 'reviewer #9 approved',
     reviewedTree: runtimeChanged ? tree : await commit('replacement tip'),
   }
-  const { id: newId } = await service.submit(id, 'None', context, assessment)
-  const index = (await harness.snapshot(Workspaces, ROOT_CONVERSATION_ID, context))!
-  return { index, oldId, newId, assessment }
+  const snapshot = async () => (await harness.snapshot(Workspaces, ROOT_CONVERSATION_ID, context))!
+  const resubmit = async () => {
+    const { id: newId } = await service.submit(id, 'None', context, assessment)
+    return { index: await snapshot(), oldId, newId, assessment }
+  }
+  return { resubmit, snapshot, directory, projectRoot }
 }
 
 it('supersedes a delivery blocked by required CI without asking the user to stop it (PR #33)', async () => {
-  const { index, oldId, newId, assessment } = await resubmit(false)
+  const { index, oldId, newId, assessment } = await (await blockedDelivery(false)).resubmit()
   expect(index.queue.map((item) => item.id)).toEqual(['unrelated', newId])
   const result = index.results[oldId]
   expect(result).toMatchObject({ outcome: 'failed', delivery: { pr: 33 } })
@@ -172,13 +187,6 @@ it('rebuilds with the renewed review and without the public copy its owner withd
   vi.spyOn(advance, 'github').mockReturnValue(
     async () => ({ commit: { sha: workspace.base } }) as never,
   )
-  const settings = {
-    repository: 'example/my-app',
-    base: 'main',
-    remote: 'origin',
-    checks: ['test -f change.txt'],
-    requiredChecks: ['verify'],
-  }
   const old = {
     risk: 'low' as const,
     review: 'original review',
@@ -195,6 +203,7 @@ it('rebuilds with the renewed review and without the public copy its owner withd
   await until(async () => (await snapshot())?.queue[0]?.delivery?.stage === 'review')
   harness.hold()
   const initial = (await snapshot())!.queue[0].delivery!
+  await configureDelivery(directory, projectRoot, settings.repository)
   const revised = { risk: 'high' as const, review: 'renewed review', reviewedTree: tree }
   await service.submit(id, 'None', context, revised)
   const renewed = (await snapshot())!.queue[0].delivery!
@@ -234,20 +243,35 @@ it('rebuilds with the renewed review and without the public copy its owner withd
 })
 
 it('supersedes a runtime-blocked delivery on the same tip and clears its active approvals', async () => {
-  const { index, oldId, newId, assessment } = await resubmit(false, true)
+  const { resubmit, snapshot, directory, projectRoot } = await blockedDelivery(false, true)
+  const before = await snapshot()
+  await configureDelivery(directory, projectRoot, 'example/other-app')
+  await expect(resubmit()).rejects.toThrow('acceptanceReview')
+  expect(await snapshot()).toEqual(before)
+  await configureDelivery(directory, projectRoot, settings.repository)
+  const { index, oldId, newId, assessment } = await resubmit()
   const old = index.results[oldId]
   expect(newId).not.toBe(oldId)
   expect(old.delivery?.approvals).toEqual([
     { action: 'publish', at: expect.any(Number), by: 'user' },
   ])
   const replacement = index.queue.find((item) => item.id === newId)!
-  expect(replacement).toMatchObject({ tip: old.tip, state: 'queued', assessment })
+  expect(replacement).toMatchObject({
+    tip: old.tip,
+    state: 'queued',
+    assessment,
+    deliveryConfig: settings,
+  })
+  expect(replacement.acceptanceReview).toBeUndefined()
+  expect(index.closing).toContainEqual(
+    expect.objectContaining({ repository: settings.repository, pr: 33 }),
+  )
   expect(replacement.delivery).toBeUndefined()
   expect(replacement.approvals).toBeUndefined()
 })
 
 it('queues the replacement behind a delivery with an uncertain merge', async () => {
-  const { index, oldId, newId } = await resubmit(true)
+  const { index, oldId, newId } = await (await blockedDelivery(true)).resubmit()
   expect(index.queue.map((item) => item.id)).toEqual([oldId, 'unrelated', newId])
   expect(index.queue[2].state).toBe('queued')
   expect(index.results[oldId]).toBeUndefined()

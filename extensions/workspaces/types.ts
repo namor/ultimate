@@ -40,6 +40,7 @@ export type QueueEntry = {
   at: SubmitTimeEntryId
   divergence: string
   state: 'queued' | 'landing' | 'waiting'
+  acceptanceReview?: EntryId
   assessment?: {
     risk: DeliveryRisk
     review: string

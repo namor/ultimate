@@ -21,7 +21,8 @@ import { PlanDoc, ProgressDoc, TaskIndexDoc } from './refs.ts'
 import type { EpicProgress, Estimate } from './refs.ts'
 import { safeToRerun } from '../../lib/replay.ts'
 
-const criteriaExample = '## Acceptance criteria\n1. The regression test passes.'
+const criteriaExample =
+  '## Acceptance criteria\n1. When the user clicks Open report, the exact report opens without a file picker.'
 
 export type Task = {
   key: string

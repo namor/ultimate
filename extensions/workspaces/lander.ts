@@ -1387,7 +1387,10 @@ export function createLander(
                   type: 'input',
                   whenBusy: 'followUp',
                   requestId: `delivery-review:${id}:${tree}${entry.rebuilds ? `:r${entry.rebuilds}` : ''}`,
-                  content: `Integration changed the reviewed tree. Independently review ${remoteBase.commit.sha}..${integrated}, then resubmit this same tip with reviewedTree ${tree}, risk and review evidence. No publication occurred.`,
+                  content:
+                    entry.acceptanceReview === undefined
+                      ? `Integration changed the reviewed tree. Independently review ${remoteBase.commit.sha}..${integrated}, then resubmit this same tip with reviewedTree ${tree}, risk and review evidence. No publication occurred.`
+                      : `Integration changed the reviewed tree. Repeat the hands-on acceptance check on ${integrated}. Have the same independent reviewer review ${remoteBase.commit.sha}..${integrated}. Resubmit this same tip with reviewedTree ${tree}, risk and the new acceptanceReview. No publication occurred.`,
                   entry: {
                     kind: LanderReportEntry.kind,
                     data: {
