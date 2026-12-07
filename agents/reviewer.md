@@ -46,7 +46,7 @@ Specialists: <question, reviewer #id, result and unresolved disagreement, or Non
 Residual risks: <nonblocking risks, or None>
 ```
 
-When approving a new personal PR delivery, end your answer with this private receipt. Use the exact reviewed tree, the accepted action and result, and the entry id of the tool result that captured the hands-on observation. The result must come from this conversation or the coordinator. Do not add a receipt if the observation is missing or does not match.
+When approving a new personal PR delivery, end your answer with this private receipt. Use the exact reviewed tree, the accepted action and result, and the entry id of a successful tool result that captured the hands-on observation. If you expect a refusal, cite a successful probe that records the refusal and what changed or stayed unchanged. The result must come from this conversation or the coordinator. Do not add a receipt if the observation is missing or does not match.
 
 ```json
 {
