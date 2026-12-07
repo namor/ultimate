@@ -2,7 +2,7 @@ import { offsetEntryId, parseConversationId, parseEntryId } from '../../lib/ids.
 import type { JsonValue } from '@earendil-works/chord/json'
 import { onCommit } from '../../lib/commits.ts'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { num, obj, opt, str } from '@earendil-works/pi-schema'
+import { int, num, obj, opt, str } from '@earendil-works/pi-schema'
 import { strEnum } from '../../lib/schema.ts'
 import {
   configure,
@@ -666,10 +666,18 @@ export default function workspaceExtension(host: ExtensionHost) {
                 'Tree SHA covered by the independent review. Defaults to this workspace tip tree; supply the integration tree when delivery requests renewed review.',
             }),
           ),
+          acceptanceReview: opt(
+            int({
+              minimum: 1,
+              maximum: Number.MAX_SAFE_INTEGER,
+              description:
+                'Reviewer answer entry ID for PR delivery. Required for new submissions and renewed review of a marked integration candidate.',
+            }),
+          ),
           review: opt(
             str({
               description:
-                'PR mode requires independent final-review evidence for this exact tip: reviewer conversation and immutable range, with no blocking findings.',
+                'Independent final-review evidence for legacy PR recovery: reviewer conversation and immutable range, with no blocking findings.',
             }),
           ),
           divergence: opt(
@@ -685,6 +693,7 @@ export default function workspaceExtension(host: ExtensionHost) {
             divergence,
             risk,
             review,
+            acceptanceReview,
             reviewedTree,
             pullRequest,
             after,
@@ -757,10 +766,11 @@ export default function workspaceExtension(host: ExtensionHost) {
               api.conversationId,
               divergence ?? '',
               caller,
-              risk && review
+              risk && (review || acceptanceReview !== undefined)
                 ? {
                     risk,
-                    review,
+                    ...(review ? { review } : {}),
+                    ...(acceptanceReview !== undefined ? { acceptanceReview } : {}),
                     ...(reviewedTree ? { reviewedTree } : {}),
                     ...(pullRequest ? { pullRequest } : {}),
                   }
