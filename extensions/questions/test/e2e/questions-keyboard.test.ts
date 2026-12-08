@@ -9,11 +9,12 @@ import type { JsonValue } from '@earendil-works/chord/json'
 import { ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { chromium } from 'playwright-core'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, onTestFinished } from 'vitest'
 import { browserBinary } from '../../../browser/server.ts'
 import { Messages } from '../../../messages/api.ts'
 import { context } from '../../../../server/harness.ts'
 import { prebuiltServer, post, removeTemp, temp, until } from '../../../../test/helpers.ts'
+import { within } from '../../../../lib/timers.ts'
 
 const questions: JsonValue[] = [
   {
@@ -51,7 +52,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).toReversed()) await close()
 })
 
-async function openCard() {
+async function openCard(browserMarks?: string[]) {
   const home = await temp('ultimate-questions-keys-')
   cleanup.push(() => removeTemp(home))
   const server = await prebuiltServer({
@@ -97,10 +98,56 @@ async function openCard() {
   })
   cleanup.push(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+  if (browserMarks) {
+    const devtools = await browser.newBrowserCDPSession()
+    const traces = new Map<number, string>()
+    const finished = Promise.withResolvers<void>()
+    const known = new Set([
+      'q84-armed',
+      'q84-pagehide',
+      'q84-fetch-keepalive',
+      'q84-fetch-ordinary',
+    ])
+    devtools.on('Tracing.dataCollected', ({ value }) => {
+      for (const entry of value as { name?: string; ts?: number }[]) {
+        if (traces.size < 16 && typeof entry.ts === 'number' && entry.name && known.has(entry.name))
+          traces.set(entry.ts, entry.name)
+      }
+    })
+    devtools.once('Tracing.tracingComplete', () => finished.resolve())
+    await devtools.send('Tracing.start', {
+      categories: 'blink.user_timing',
+      transferMode: 'ReportEvents',
+    })
+    cleanup.push(async () => {
+      try {
+        await within(
+          1500,
+          devtools.send('Tracing.end').then(() => finished.promise),
+          () => new Error('trace not finished'),
+        )
+        browserMarks.push(...[...traces].toSorted(([a], [b]) => a - b).map(([, name]) => name))
+      } catch {
+        browserMarks.push('trace-unavailable')
+      }
+    })
+    await page.addInitScript((origin) => {
+      if (location.origin !== origin) return
+      addEventListener('pagehide', () => performance.mark('q84-pagehide'), { once: true })
+      const original = window.fetch
+      window.fetch = function (this: Window, ...args: Parameters<typeof fetch>) {
+        const [input, init] = args
+        if (input === '/api/extensions/questions/actions/answer' && init?.method === 'POST')
+          performance.mark(init.keepalive ? 'q84-fetch-keepalive' : 'q84-fetch-ordinary')
+        return original.apply(this, args)
+      }
+      performance.mark('q84-armed')
+    }, server.url)
+  }
   await page.goto(`${server.url}/?conversation=${ultimate}`)
   const card = page.locator(`[data-questions-card="message:${asked.id}"]`)
   await card.locator('fieldset').nth(2).waitFor()
-  return { conversation, log, ask, asked, page, card }
+  return { conversation, log, ask, asked, page, card, server }
 }
 
 it('answers a decisions card with letters, arrows and Enter', async () => {
@@ -206,7 +253,80 @@ it.each([
   ['inside the undo window', false],
   ['after the timer fires but before the request reaches the server', true],
 ])('sends one answer when the page is left %s', async (_label, timerFirst) => {
-  const { log, asked, page, card } = await openCard()
+  const events: [phase: string, ...ids: number[]][] = []
+  let dropped = 0
+  let received = 0
+  let polled: number | null = null
+  let savedCount: number | null = null
+  let beforeCleanupCount: number | null = null
+  const browserMarks: string[] = []
+  const mark = (phase: string, ...ids: number[]) => {
+    if (events.length < 32) events.push([phase, ...ids])
+    else dropped++
+  }
+  onTestFinished(() => {
+    console.info(
+      '[questions-navigation]',
+      JSON.stringify({
+        case: timerFirst ? 'timer-first' : 'undo-window',
+        received,
+        polled,
+        savedCount,
+        beforeCleanupCount,
+        events,
+        dropped,
+        browserMarks,
+      }),
+    )
+  })
+
+  const { log, asked, page, card, server } = await openCard(browserMarks)
+  const answers = async () =>
+    (await log())?.messages.filter((m) => m.re === asked.id && m.from === 'user') ?? []
+  cleanup.push(async () => {
+    mark('teardown-started')
+    if (polled !== null) return
+    try {
+      beforeCleanupCount = (await answers()).length
+    } catch {
+      mark('teardown-count-unavailable')
+    }
+  })
+  mark('card-ready', asked.id)
+  server.http.prependListener('request', (request, response) => {
+    if (request.method !== 'POST' || request.url !== '/api/extensions/questions/actions/answer')
+      return
+    const id = ++received
+    mark('ingress', id)
+    request.once('end', () => mark('request-complete', id))
+    response.once('finish', () => mark('http-finish', id, response.statusCode))
+    response.once('close', () => mark('http-close', id, Number(response.writableFinished)))
+  })
+  const invoke = server.extensions.invoke
+  server.extensions.invoke = (...call) => {
+    const [extension, action, args, signal, , caller] = call
+    if (
+      extension !== 'questions' ||
+      action !== 'answer' ||
+      caller !== 'ui' ||
+      !args ||
+      typeof args !== 'object' ||
+      !('messageId' in args) ||
+      args.messageId !== asked.id
+    )
+      return invoke(...call)
+    mark('action-admitted', asked.id)
+    const work = invoke(...call)
+    void work.then(
+      (result) => {
+        if (result && typeof result === 'object' && 'id' in result && typeof result.id === 'number')
+          mark('action-reply', asked.id, result.id)
+        else mark('action-no-id', asked.id)
+      },
+      () => mark('action-rejected', asked.id, Number(signal.aborted)),
+    )
+    return work
+  }
   const requests: string[] = []
   const cd = timerFirst ? await page.context().newCDPSession(page) : undefined
   if (cd) {
@@ -219,14 +339,20 @@ it.each([
     .getByRole('button', { name: `Send: answer to message ${asked.id}`, exact: true })
     .click()
   await card.getByRole('button', { name: 'Undo' }).waitFor()
+  mark('undo-appeared', asked.id)
   // Let the timer fire, but don't let its request reach the server before pagehide.
   if (cd) await until(() => requests.length > 0)
   await page.goto('about:blank')
+  mark('navigated')
   if (cd) await cd.send('Fetch.continueRequest', { requestId: requests[0] })
-  const answers = async () =>
-    (await log())?.messages.filter((m) => m.re === asked.id && m.from === 'user') ?? []
-  await until(async () => (await answers()).length > 0)
+  try {
+    await until(async () => (polled = (await answers()).length) > 0)
+  } finally {
+    mark('poll-ended')
+  }
   const saved = await answers()
+  savedCount = saved.length
+  if (saved[0]) mark('durable-reply', asked.id, saved[0].id)
   expect(saved).toHaveLength(1)
   expect(saved[0].text).toMatch(/^1a\. .+\n\n2a\. .+\n\n3a\. Land it: yes$/)
   expect(requests).toHaveLength(timerFirst ? 1 : 0)
