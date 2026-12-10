@@ -3,6 +3,7 @@ import { delimiter, join } from 'node:path'
 import { chromium } from 'playwright-core'
 import { afterEach, expect, it, vi } from 'vitest'
 import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux'
+import { ToolResultEntry } from '@earendil-works/pi-durable'
 import type { ConversationDocToken, ConversationId } from '@earendil-works/pi-durable'
 import { ProjectTrustStore } from '@earendil-works/pi-coding-agent'
 import { context } from '../../server/harness.ts'
@@ -10,6 +11,7 @@ import { projectDecision, projectSettings } from '../../lib/project-setup.ts'
 import { git } from '../../lib/git.ts'
 import { browserBinary } from '../../extensions/browser/server.ts'
 import { fastForwardOnlyTargetBranch } from '../../extensions/workspaces/lander.ts'
+import { pullRequestText } from '../../extensions/workspaces/pull-request.ts'
 import { setAutomaticSummaries } from '../../extensions/conversations/summary.ts'
 import type { WorkspaceIndex } from '../../extensions/workspaces/types.ts'
 import { fauxServer, post, removeTemp, sourceCopy, temp, until } from '../helpers.ts'
@@ -44,7 +46,7 @@ it('advances the target worktree without touching the source after its checked-o
   expect(await git(source, 'rev-parse', 'main')).toBe(candidate)
 })
 
-it('keeps main unchanged and exposes a candidate-bound PR approval with declined trust', async () => {
+it('requires reviewed observation before candidate-bound approval with declined trust', async () => {
   const home = await temp('ultimate-delivery-')
   cleanup.push(() => removeTemp(home))
   const project = join(home, 'project')
@@ -117,37 +119,103 @@ it('keeps main unchanged and exposes a candidate-bound PR approval with declined
   await writeFile(join(path, 'feature.txt'), 'Verified fixture\n')
   await git(path, 'add', 'feature.txt')
   await git(path, 'commit', '-m', 'Add fixture feature')
-  server.host.faux!.setResponses([
-    fauxAssistantMessage(
-      [
-        fauxToolCall('workspace', {
-          action: 'submit',
-          divergence: 'None',
-          risk: 'high',
-          review: 'Independent fixture review, exact tip approved',
-          pullRequest: { title: 'Add the fixture feature', body: 'The feature file now exists.' },
-        }),
-      ],
-      { stopReason: 'toolUse' },
-    ),
-    fauxAssistantMessage('Waiting for PR approval.'),
-    fauxAssistantMessage('The fixture remote is intentionally not a GitHub publication target.'),
-  ])
   const conversation = (await server.harness.conversation(id, context))!
-  await (
-    await conversation.submit({ type: 'input', content: 'Submit the verified fixture.' }, context)
-  ).wait(context)
-  await until(
-    async () =>
-      !!(await server.harness.snapshot(doc, 1 as ConversationId, context))?.queue[0]?.delivery,
+  const snapshot = () => server.harness.snapshot(doc, 1 as ConversationId, context)
+  const call = async (
+    tool: string,
+    args: Parameters<typeof fauxToolCall>[1],
+    reviewerAnswer?: string,
+  ) => {
+    server.host.faux!.setResponses([
+      fauxAssistantMessage([fauxToolCall(tool, args)], { stopReason: 'toolUse' }),
+      ...(reviewerAnswer === undefined ? [] : [fauxAssistantMessage(reviewerAnswer)]),
+      fauxAssistantMessage('Fixture call complete.'),
+      fauxAssistantMessage('The fixture remote is not a GitHub publication target.'),
+    ])
+    await (
+      await conversation.submit({ type: 'input', content: `Call ${tool}.` }, context)
+    ).wait(context)
+    const receipt = (await conversation.context(context)).entries.findLast((entry) => {
+      const message = entry.model?.[0]
+      return (
+        ToolResultEntry.is(entry) && message?.role === 'toolResult' && message.toolName === tool
+      )
+    })!
+    const message = receipt.model?.[0]
+    if (message?.role !== 'toolResult') throw new Error(`Expected ${tool} tool result`)
+    return { ...message, entry: receipt.id }
+  }
+  const submit = (acceptanceReview?: number) =>
+    call('workspace', {
+      action: 'submit',
+      divergence: 'None',
+      risk: 'high',
+      ...(acceptanceReview === undefined
+        ? { review: 'Independent fixture review, exact tip approved' }
+        : { acceptanceReview }),
+      pullRequest: { title: 'Add the fixture feature', body: 'The feature file now exists.' },
+    })
+  const unsubmitted = await snapshot()
+  const missing = await submit()
+  expect(missing.isError).toBe(true)
+  expect(JSON.stringify(missing.content)).toContain(
+    'requires risk and an acceptanceReview entry ID',
   )
-  const snapshot = (await server.harness.snapshot(
-    doc,
-    1 as ConversationId,
-    context,
-  )) as WorkspaceIndex
-  const entry = snapshot.queue[0]
+  expect(await snapshot()).toEqual(unsubmitted)
+
+  const observation = await call('bash', { command: "grep -Fx 'Verified fixture' feature.txt" })
+  expect(observation.isError).toBe(false)
+  const answer = (tree: string) =>
+    'Scripted review of the fixture observation.\n\n```json\n' +
+    JSON.stringify({
+      verdict: 'approved',
+      tree,
+      check: 'grep printed Verified fixture',
+      observation: observation.entry,
+    }) +
+    '\n```'
+  const first = await call(
+    'subagent',
+    {
+      action: 'start',
+      label: 'fixture reviewer',
+      tools: ['bash'],
+      task: 'Review the recorded fixture observation.',
+    },
+    answer(await git(project, 'rev-parse', `${baseline}^{tree}`)),
+  )
+  expect(first.isError).toBe(false)
+  const reviewer = first.details as { conversationId: number; answerId: number }
+  const wrong = await submit(reviewer.answerId)
+  expect(wrong.isError).toBe(true)
+  expect(JSON.stringify(wrong.content)).toContain(
+    'Acceptance receipt does not cover the candidate tree',
+  )
+  expect(await snapshot()).toEqual(unsubmitted)
+
+  const tree = await git(path, 'rev-parse', 'HEAD^{tree}')
+  const final = await call(
+    'subagent',
+    {
+      action: 'message',
+      id: reviewer.conversationId,
+      text: 'Review the exact fixture tree.',
+    },
+    answer(tree),
+  )
+  expect(final.isError).toBe(false)
+  const { answerId } = final.details as { answerId: number }
+  const admitted = await submit(answerId)
+  expect(admitted.isError).toBe(false)
+  await until(async () => !!(await snapshot())?.queue[0]?.delivery)
+  const entry = (await snapshot())!.queue[0]
   const delivery = entry.delivery!
+  const breadcrumb = `#${reviewer.conversationId}/${answerId}`
+  expect(entry.acceptanceReview).toBe(answerId)
+  expect(delivery.review).toBe(breadcrumb)
+  expect(delivery.tree).toBe(tree)
+  expect(pullRequestText(delivery).body).not.toContain(breadcrumb)
+  expect(pullRequestText(delivery).body).not.toContain('grep printed Verified fixture')
   expect(delivery.stage).toBe('publish')
   expect(delivery.pullRequest).toEqual({
     title: 'Add the fixture feature',

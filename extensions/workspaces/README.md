@@ -142,14 +142,15 @@ fail closed. Activation needs separate user authority for that repository's publ
 It does not enable project agents, extensions, skills or settings. Previews ignore the personal opt-in and never publish.
 The resolved configuration is frozen on submission, so a later settings change cannot retarget unfinished work.
 
-In this mode `workspace submit` also takes `risk` (`low`, `medium`, `high`) and `review` (independent reviewer and immutable
-range, with no blocking findings). Risk assessment and review judgment belong to the coordinator, not a code classifier.
+New PR submissions take `risk` (`low`, `medium`, `high`) and `acceptanceReview`, the private entry id of the independent reviewer's approved answer. Before coding, record one sentence naming the user's action and observable result. Use it for the automated regression when it applies and for a separate hands-on check. Use the actual artifact for docs or internal changes. If the user accepts a narrower result, keep the original visible and verify the accepted result without claiming the original.
+
+The reviewer compares both checks with the accepted result and links the hands-on tool result in the approved answer. Submission checks that the receipt comes from a separate child conversation and covers the candidate tree. It checks the referenced tool result, not what the result means. A passing suite or a self-reported pass is not a hands-on observation. Keep the receipt and its references out of the public PR.
+
 The lander prepares the candidate and runs every explicit local check serially. A flaky rerun does not qualify for publication.
 Here `pnpm verify` performs frozen installs, format/lint/types/dependency checks, root fast/e2e tests and the tracked project-extension
 suites, using a temporary HOME and an environment allowlist. It starts no real native Cursor work or external model requests.
-This is evidence for the checked tree, installed locked dependencies and runtime, not a hermetic guarantee about every machine.
-If integration changes the reviewed tree, publication waits for independent review of the reported candidate; resubmit the same
-workspace tip with `reviewedTree`, `risk` and `review`. No main-branch merge in the workspace is needed.
+This is evidence for the checked tree, installed locked dependencies and runtime, not a guarantee about every machine.
+If integration changes the reviewed tree, publication waits. Repeat the hands-on check and independent review on the reported candidate, then resubmit the same workspace tip with `reviewedTree`, `risk` and a fresh `acceptanceReview`. Already-queued deliveries submitted with `review` keep their existing recovery path. No main-branch merge in the workspace is needed.
 
 Only then does delivery push the immutable SHA to its submission branch and create/reconcile a PR in the explicit repository.
 The queue record holds the candidate, tree, destination, check time, write intents and PR identity across replacement tasks.

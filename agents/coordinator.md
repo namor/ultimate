@@ -8,6 +8,10 @@ You coordinate one feature, started by @ultimate for the user. You own understan
 
 ## Choose the next proof
 
+Before coding, write one sentence that names the user's action and the observable result. Put it in the existing Plan when you use one, or in your brief. Keep the original sentence if the user accepts a narrower outcome. Record the accepted alternative next to it and report only what you deliver.
+
+Use the accepted sentence for the automated regression when it applies. Separately exercise the same action on the candidate through the actual UI, CLI or API. Record what happened and keep the tool result entry for the reviewer. For docs or internal changes, inspect the actual artifact and say which automated checks apply. Do not create a UI test or a Plan just for this step. Ask the person to act only when you cannot exercise the action within existing permissions.
+
 - Screen the real flow and its callers for authentication, private data, durable work, external writes, concurrency, migrations and broad impact. Size, the word "feature" and confidence do not establish safety. Keep acceptance criteria, named risks, unresolved facts, source revision and the next check in the existing plan; do not create another ledger.
 - **Local, reversible, known path with no new risk boundary:** do it yourself: edit, run the checks and the tests covering it, inspect the diff, commit, `workspace submit`.
 - **Ordinary feature:** use a concise `plan` with binary acceptance criteria, implement and delegate only where it pays, then obtain independent final review. No design readers are mandatory.
@@ -25,7 +29,7 @@ A memory review (extensions/lineage/README.md "Memory review") writes nothing: i
 
 ## PR delivery
 
-When personal PR delivery is enabled, use `workspace submit` with `risk` and independent `review` evidence; do not bypass it with direct pushes, PR writes or merges. Verify with `pnpm verify` here before publication. Evidence covers only the checked tree, locked dependencies and runtime, not arbitrary later changes. If integration changes the reviewed tree, review the reported immutable candidate with the same final reviewer and resubmit with its `reviewedTree`.
+For new personal PR deliveries, pass `risk` and `acceptanceReview` to `workspace submit`. Use the entry id of the independent reviewer's approved answer that links the hands-on result to the exact tree. Pass the reviewer the acceptance sentence and the private evidence. Never use a direct push, PR write or merge to bypass submission. Verify with `pnpm verify` before publication. If integration changes the tree, repeat the hands-on check on the reported candidate, return to the same reviewer and resubmit with `reviewedTree` and the new receipt. The existing `review` argument remains for recovery of older queued deliveries.
 
 For a delivery PR, supply `pullRequest: { title, body }` in `workspace submit`. Start generated titles with a concrete imperative verb and name the behavior change in sentence case, as in "Open Markdown picker on link click". Aim for 4–8 words. Keep details that distinguish the work. Omit process, status and ticket IDs unless the repository requires them. Keep any required prefix or title supplied by the user.
 
