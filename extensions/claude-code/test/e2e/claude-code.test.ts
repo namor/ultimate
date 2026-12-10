@@ -2,7 +2,7 @@
 // availability, subscription accounting, status refresh, browser event reconnect, active source reload, durable
 // close/reopen, supervised release/close/reopen, disable, missing CLI, unreadable auth status, user cancellation,
 // permanent failure and worker cleanup.
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import {
@@ -345,7 +345,7 @@ export default function (host) {
 }
 `,
     )
-    server.vite.watcher.emit('change', join(folder, 'server.ts'))
+    server.vite.watcher.emit('change', await realpath(join(folder, 'server.ts')))
     await until(() =>
       server.extensions
         .catalogue()
