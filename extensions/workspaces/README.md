@@ -167,8 +167,9 @@ comment, and the delivery branch stays. Uncertain writes must be reconciled firs
 One `workspaces.lander` task per source checkout runs the queue. Its `next` phase takes the first entry the lander can move
 now (`pick` in `delivery.ts`); an entry that waits on a person never holds the slot and never expires. One PR is in flight per
 repository: a second verified candidate parks at `publish` until the first merges, so a merge never stales a sibling PR. When
-nothing is ready but something waits on GitHub, the task sleeps until the earliest poll (30 s); when everything waits on a
-person, it ends, and the action that clears the wait (an approval, a recheck, a resubmission) starts it again. `waits(d)`
+nothing is ready but something waits on GitHub, the task sleeps until the next poll. A PR parked on a failed check or merge
+approval gets a read-only poll every five minutes when the lander has no ready work. It holds no slot. Other waits on a person
+let the task end; the action that clears the wait starts it again. `waits(d)`
 (`delivery.ts`) is the single source of truth for "who clears it"; the card, the sidebar, the questions pill and `authorize`
 all read it.
 
@@ -189,7 +190,8 @@ all read it.
 
 **Mechanical decisions are the lander's code.** Every block carries a structured `cause` (`check-failed`, `infra`, `closed`,
 `runtime`, `github`, `uncertain-write`, `auth`, `safety`, `stale`); nothing matches reason text. A required check that
-concluded `failure` blocks to the branch. One that concluded otherwise (`cancelled`, `timed_out`, `startup_failure`) or never
+concluded `failure` blocks to the branch. A later pass on the same head moves the delivery on without an agent recheck or an
+automatic CI retry. Unchanged failures do not wake the branch again. One that concluded otherwise (`cancelled`, `timed_out`, `startup_failure`) or never
 ran within an hour is an infrastructure failure: the lander cancels a stuck run and reruns the completed one through the Actions API, at
 most `MAX_RERUNS` (2) times per candidate, then blocks to the branch with cause `infra`. Before a new push or merge, the
 lander reads the base ref. If it has advanced from the verified baseline, the lander rebuilds without spending CI on an
@@ -243,9 +245,13 @@ Squash and rebase merges do not provide this parent evidence. If the local targe
 already contains the merge, the lander leaves it alone. Conflicting evidence stays on hold. An exact PR closed without a merge
 ends as a failed delivery. It wakes the submitting branch and does not emit `workspaces.landed`.
 
-For a parked delivery, the submitting branch or @ultimate can call `workspaces/reconcile` with `{ id, candidate, tree }`.
+Before diagnosing a parked delivery, the submitting branch or @ultimate calls `workspaces/reconcile` with `{ id, candidate, tree }`.
 The action reads GitHub without publishing, merging, closing or retrying the PR. It queues a proven terminal outcome for the
-lander. An open PR leaves the wait unchanged. The same action can correct a retained failed result with an exact stop decision
+lander. For an exact open PR parked on a failed check or merge approval, it returns the reported base and latest required-check
+results. Passing checks clear the failure. If the approved merge path has not started, a proven base advance is recorded on the
+card but does not authorize closing the PR. After approval, the lander reads GitHub again and uses the normal rebuild path if
+the base is still ahead. The rebuilt candidate needs fresh verification and its own applicable review and approval.
+The same action can correct a retained failed result with an exact stop decision
 if the local target already contains the proven merge. It keeps the stop in the audit, emits the first `workspaces.landed` for
 that submission. It does not conclude the branch or change the workspace's current landing marker. Repeating it does not emit another event.
 Neither path records an approval or a merge intent. A saved merge intent without a successful GitHub response does not prove

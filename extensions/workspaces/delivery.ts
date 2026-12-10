@@ -135,6 +135,11 @@ export function waits(d: Delivery): Wait | undefined {
   return undefined
 }
 
+export const watchesPull = (d: Delivery) =>
+  !!d.pr &&
+  !uncertainWrite(d) &&
+  (waits(d)?.on === 'merge' || (d.stage === 'blocked' && d.cause === 'check-failed'))
+
 export const inFlight = (d: Delivery) => d.slot === true
 
 export const standingAsk = (d: Delivery, action: 'publish' | 'merge', grant: StandingGrant) =>

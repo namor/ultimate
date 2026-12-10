@@ -2,8 +2,8 @@ import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
 import { expect, it, vi } from 'vitest'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import { createLander } from '../lander.ts'
-import { advanceDelivery, deliveryRuntime } from '../advance.ts'
-import { pick } from '../delivery.ts'
+import { advanceDelivery, deliveryRuntime, refreshDelivery } from '../advance.ts'
+import { pick, supersedes } from '../delivery.ts'
 import { SubmissionFailed } from '../api.ts'
 import { deliveryAsk } from '../ask.ts'
 import type { Delivery } from '../delivery.ts'
@@ -14,6 +14,7 @@ vi.mock('../../../lib/git.ts', () => ({ git: vi.fn<typeof git>() }))
 vi.mock('../advance.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../advance.ts')>()),
   advanceDelivery: vi.fn<typeof advanceDelivery>(),
+  refreshDelivery: vi.fn<typeof refreshDelivery>(),
   deliveryRuntime: vi.fn<() => string>(() => 'runtime-B'),
 }))
 
@@ -47,10 +48,11 @@ function fixture(delivery?: Delivery) {
   }
   const commits: unknown[] = []
   const tx = { doc: async () => index, appendEntry: async () => undefined }
+  let now = 0
   const runtime = {
     signal: new AbortController().signal,
     conversationId: 28,
-    now: () => 0,
+    now: () => now,
     snapshot: async () => structuredClone(index),
     memo: async () => ({ runtime: 'runtime-A' }),
     commit: async (update: (transaction: typeof tx) => unknown) => {
@@ -60,10 +62,11 @@ function fixture(delivery?: Delivery) {
     },
   }
   const emit = vi.fn<(...args: unknown[]) => void>()
+  const submit = vi.fn<(...args: unknown[]) => void>()
   const { land, next } = createLander(
     {
       emit,
-      harness: () => ({ commit: runtime.commit, conversation: async () => undefined }),
+      harness: () => ({ commit: runtime.commit, conversation: async () => ({ submit }) }),
       doc: () => undefined,
       notice: () => undefined,
     } as never,
@@ -77,9 +80,206 @@ function fixture(delivery?: Delivery) {
       runtime as never,
       context,
     )
-  const schedule = () => next({ input: { source: '/fixture' } } as never, runtime as never, context)
-  return { index, commits, emit, run, schedule }
+  const schedule = (at = now) => {
+    now = at
+    return next({ input: { source: '/fixture' } } as never, runtime as never, context)
+  }
+  return { index, commits, emit, run, schedule, submit }
 }
+
+it('observes a later green attempt on a parked PR without repeating its failure wake', async () => {
+  const settings = {
+    repository: 'example/my-app',
+    remote: 'origin',
+    base: 'main',
+    checks: ['verify'],
+    requiredChecks: ['verify'],
+  }
+  const original = {
+    settings,
+    candidate: 'a'.repeat(40),
+    baseline: 'b'.repeat(40),
+    tree: 'c'.repeat(40),
+    branch: 'ultimate-delivery/test',
+    checkedAt: 0,
+    runtime: deliveryRuntime(),
+    stage: 'ci',
+    risk: 'medium',
+    review: 'review of fixture tree',
+    pr: 3,
+  } satisfies Delivery
+  const f = fixture(original)
+  const actual = await vi.importActual<typeof import('../advance.ts')>('../advance.ts')
+  let conclusion = 'failure'
+  let base = original.baseline
+  let laggedPulls = 0
+  const methods = new Set<string>()
+  const api: import('../advance.ts').Github = async (path, method = 'GET') => {
+    methods.add(method)
+    if (path.endsWith('/pulls/3'))
+      return {
+        number: 3,
+        state: 'open',
+        merged: false,
+        head: {
+          sha: original.candidate,
+          ref: original.branch,
+          repo: { full_name: settings.repository },
+        },
+        base: {
+          sha: laggedPulls-- > 0 ? original.baseline : base,
+          ref: settings.base,
+          repo: { full_name: settings.repository },
+        },
+      } as never
+    if (path.endsWith('/protection'))
+      return {
+        enforce_admins: { enabled: true },
+        required_pull_request_reviews: {},
+        required_status_checks: { strict: true, checks: [{ context: 'verify', app_id: 1 }] },
+      } as never
+    if (path.endsWith(`${original.candidate}/check-runs?filter=latest&per_page=100`))
+      return {
+        total_count: 1,
+        check_runs: [
+          {
+            name: 'verify',
+            head_sha: original.candidate,
+            status: 'completed',
+            conclusion,
+            app: { id: 1, slug: 'github-actions' },
+          },
+        ],
+      } as never
+    if (path.endsWith('/git/matching-refs/heads/main'))
+      return [{ ref: 'refs/heads/main', object: { type: 'commit', sha: base } }] as never
+    if (path.includes('/compare/'))
+      return { status: 'ahead', merge_base_commit: { sha: original.baseline } } as never
+    throw new Error(`Unexpected GitHub read: ${path}`)
+  }
+  vi.mocked(advanceDelivery).mockImplementation((source, delivery, save, signal, _api, now) =>
+    actual.advanceDelivery(
+      source,
+      { ...delivery, runtime: actual.deliveryRuntime() },
+      (next) => save({ ...next, runtime: delivery.runtime }),
+      signal,
+      api,
+      now,
+    ),
+  )
+  vi.mocked(refreshDelivery).mockImplementation(async (source, delivery, signal, _api, now) => {
+    const input = { ...delivery, runtime: actual.deliveryRuntime() }
+    const next = await actual.refreshDelivery(source, input, signal, api, now)
+    return next === input ? delivery : { ...next, runtime: delivery.runtime }
+  })
+  const step = async (at: number) => {
+    await f.schedule(at)
+    const next = f.commits.at(-1)
+    expect(next).toMatchObject({ status: 'running', checkpoint: { phase: 'land' } })
+    await f.run((next as { checkpoint: { phase: string; id: string; attempt: number } }).checkpoint)
+  }
+  await step(0)
+  expect(f.index.queue[0]).toMatchObject({
+    state: 'waiting',
+    delivery: { stage: 'blocked', cause: 'check-failed' },
+  })
+  expect(f.submit).toHaveBeenCalledTimes(1)
+  await f.schedule(1)
+  expect(f.commits.at(-1)).toMatchObject({ status: 'sleeping' })
+  await step(3_600_000)
+  expect(f.index.queue[0]).toMatchObject({
+    state: 'waiting',
+    delivery: { stage: 'blocked', cause: 'check-failed' },
+  })
+  expect(f.submit).toHaveBeenCalledTimes(1)
+  expect(f.index.queue[0].delivery?.slot).toBeUndefined()
+  conclusion = 'success'
+  await step(79_200_000)
+  expect(f.index.queue[0].delivery).toMatchObject({ stage: 'merge', candidate: original.candidate })
+  expect(f.index.queue[0].delivery?.mergeApproved).toBeUndefined()
+  expect(f.submit).toHaveBeenCalledTimes(1)
+  base = 'd'.repeat(40)
+  await step(82_800_000)
+  expect(f.index.queue[0]).toMatchObject({
+    state: 'waiting',
+    delivery: { stage: 'merge', reason: expect.stringContaining('main moved') },
+  })
+  expect(f.index.closing).toBeUndefined()
+  const parked = structuredClone(f.index.queue[0])
+  await step(83_100_000)
+  expect(f.index.queue[0]).toMatchObject({
+    steps: parked.steps,
+    delivery: { decisions: parked.delivery!.decisions },
+  })
+  expect(f.submit).toHaveBeenCalledTimes(1)
+  const approved = f.index.queue[0].delivery!
+  approved.mergeApproved = true
+  approved.approvals = [
+    { action: 'merge', by: 'user', at: 83_100_001, candidate: approved.candidate },
+  ]
+  delete approved.pollAt
+  laggedPulls = 2
+  await step(83_100_001)
+  expect(f.index.queue[0]).toMatchObject({ id: 'submission', state: 'queued', rebuilds: 1 })
+  expect(f.index.queue[0].delivery).toBeUndefined()
+  expect(f.index.queue[0].approvals).toEqual(approved.approvals)
+  expect(f.index.closing).toEqual([expect.objectContaining({ pr: 3 })])
+  expect(f.submit).toHaveBeenCalledTimes(1)
+  expect([...methods]).toEqual(['GET'])
+})
+
+it('lets a replacement retire an exact parked PR while its observation is in progress', async () => {
+  const f = fixture({
+    settings: {
+      repository: 'example/my-app',
+      remote: 'origin',
+      base: 'main',
+      checks: ['verify'],
+      requiredChecks: ['verify'],
+    },
+    candidate: 'a'.repeat(40),
+    baseline: 'b'.repeat(40),
+    tree: 'c'.repeat(40),
+    branch: 'ultimate-delivery/test',
+    checkedAt: 1,
+    runtime: deliveryRuntime(),
+    risk: 'medium',
+    review: 'fixture',
+    stage: 'blocked',
+    cause: 'check-failed',
+    reason: 'Required GitHub check verify: failure',
+    resumeStage: 'ci',
+    pr: 3,
+    wake: { block: 1, to: 'branch' },
+  })
+  const old = f.index.queue[0]
+  const replacement = {
+    ...old,
+    id: 'replacement',
+    tip: 'd'.repeat(40),
+    delivery: undefined,
+    state: 'queued' as const,
+  }
+  const reading = Promise.withResolvers<void>()
+  const green = Promise.withResolvers<Delivery>()
+  vi.mocked(refreshDelivery).mockImplementation(async () => {
+    reading.resolve()
+    return green.promise
+  })
+  await f.schedule(10)
+  const checkpoint = (
+    f.commits.at(-1) as { checkpoint: { phase: string; id: string; attempt: number } }
+  ).checkpoint
+  const observation = f.run(checkpoint)
+  await reading.promise
+  const replace = supersedes(old, replacement)
+  f.index.queue = replace ? [replacement] : [old, replacement]
+  green.resolve({ ...old.delivery!, stage: 'merge' })
+  await observation
+  expect(replace).toBe(true)
+  expect(f.index.queue.map((item) => item.id)).toEqual(['replacement'])
+  expect(f.submit).not.toHaveBeenCalled()
+})
 
 it('parks through the scheduler, so an approval committed after its snapshot is picked up next', async () => {
   const delivery: Delivery = {
