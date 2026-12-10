@@ -153,12 +153,10 @@ async function branchHead(api: Github, repository: string, branch: string) {
   return found.object.sha
 }
 
-async function requireBaseline(api: Github, d: Delivery, pull?: Pull) {
+async function requireBaseline(api: Github, d: Delivery, observedTarget?: string) {
   const { repository, base } = d.settings
-  const target = await branchHead(api, repository, base)
+  const target = observedTarget ?? (await branchHead(api, repository, base))
   if (!target) throw new Block('safety', `Cannot establish the current ${base} ref`)
-  if (pull && pull.base.sha !== target)
-    throw new Block('safety', 'The fresh PR base commit differs from the current target ref')
   if (target === d.baseline) return
   if (d.publishIntent && !d.published)
     throw new Block('uncertain-write', `${base} changed while publication was unconfirmed`)
@@ -168,6 +166,37 @@ async function requireBaseline(api: Github, d: Delivery, pull?: Pull) {
   if (comparison.status !== 'ahead' || comparison.merge_base_commit.sha !== d.baseline)
     throw new Block('safety', `${base} is no longer a descendant of the verified base`)
   throw new Block('stale', `${base} moved to ${target.slice(0, 7)} since the candidate was built`)
+}
+
+async function inspectPullBase(
+  api: Github,
+  d: Delivery,
+  pull: Pull,
+  readPull: () => Promise<Pull>,
+  settle: (pull: Pull) => Promise<Delivery | undefined>,
+) {
+  const readBase = () => branchHead(api, d.settings.repository, d.settings.base)
+  let target = await readBase()
+  if (pull.base.sha !== target) {
+    pull = await readPull()
+    const terminal = await settle(pull)
+    if (terminal) return { terminal }
+    target = await readBase()
+  }
+  if (!target || pull.base.sha !== target)
+    throw new Block('safety', 'The fresh PR base commit differs from the current target ref')
+  try {
+    await requireBaseline(api, d, target)
+    return { target }
+  } catch (error) {
+    if (!(error instanceof Block) || error.cause !== 'stale') throw error
+    const latest = await readPull()
+    const terminal = await settle(latest)
+    if (terminal) return { terminal }
+    if (latest.base.sha !== target)
+      throw new Block('safety', 'The PR base changed during the ancestry check')
+    return { target, stale: error }
+  }
 }
 
 async function readChecks(api: Github, d: Delivery) {
@@ -199,7 +228,8 @@ export async function observePullOutcome(
     throw new Block('safety', 'No exact recorded delivery PR to reconcile')
   const readPull = () => api<Pull>(`repos/${delivery.settings.repository}/pulls/${delivery.pr}`)
   const pull = await readPull()
-  const terminal = await terminalPull(source, delivery, pull, signal, api, now)
+  const settle = (snapshot: Pull) => terminalPull(source, delivery, snapshot, signal, api, now)
+  const terminal = await settle(pull)
   if (terminal || !refreshOpen || !watchesPull(delivery)) return { delivery: terminal }
   if (delivery.runtime !== deliveryRuntime())
     throw new Block('runtime', 'Verification runtime changed; verify a new delivery')
@@ -224,17 +254,14 @@ export async function observePullOutcome(
   if (!passed && delivery.stage === 'blocked') return { evidence }
   let reason: string | undefined
   if (passed) {
-    try {
-      await requireBaseline(api, delivery, pull)
-    } catch (error) {
-      if (!(error instanceof Block) || error.cause !== 'stale') throw error
-      const raced = await terminalPull(source, delivery, await readPull(), signal, api, now)
-      if (raced) return { delivery: raced }
+    const base = await inspectPullBase(api, delivery, pull, readPull, settle)
+    if (base.terminal) return { delivery: base.terminal }
+    evidence.base = base.target
+    if (base.stale)
       reason =
         delivery.risk !== 'low' && !delivery.mergeApproved
-          ? `${error.message}. After merge approval, the lander rebuilds instead of merging this candidate.`
-          : `${error.message}. The lander rebuilds instead of merging this candidate.`
-    }
+          ? `${base.stale.message}. After merge approval, the lander rebuilds instead of merging this candidate.`
+          : `${base.stale.message}. The lander rebuilds instead of merging this candidate.`
     if (delivery.stage === 'merge' && delivery.reason === reason) return { evidence }
   }
   const next: Delivery = { ...delivery, stage: passed ? 'merge' : 'ci', since: now }
@@ -359,6 +386,41 @@ const causeOf = (error: unknown): Cause => {
   return 'github'
 }
 
+export async function refreshDelivery(
+  source: string,
+  delivery: Delivery,
+  signal: AbortSignal,
+  api: Github = github(source, signal),
+  now = Date.now(),
+) {
+  try {
+    const observed = await observePullOutcome(source, delivery, signal, api, now, true)
+    return observed.delivery ?? delivery
+  } catch (error) {
+    signal.throwIfAborted()
+    const cause = causeOf(error)
+    if (cause === 'github') return delivery
+    return blockedDelivery(delivery, cause, error, now)
+  }
+}
+
+function blockedDelivery(d: Delivery, cause: Cause, error: unknown, now: number): Delivery {
+  const next: Delivery = {
+    ...d,
+    stage: 'blocked',
+    resumeStage: d.stage === 'blocked' ? d.resumeStage : d.stage,
+    cause,
+    reason: error instanceof Error ? error.message.split('\n')[0].slice(0, 240) : 'Delivery failed',
+    since: now,
+  }
+  delete next.wake
+  next.decisions = [
+    ...(d.decisions ?? []).slice(-19),
+    { at: now, what: `blocked: ${cause}`, why: next.reason },
+  ]
+  return next
+}
+
 export async function advanceDelivery(
   source: string,
   delivery: Delivery,
@@ -366,7 +428,6 @@ export async function advanceDelivery(
   signal: AbortSignal,
   api: Github = github(source, signal),
   now = Date.now(),
-  observeOnly = false,
 ) {
   const d = structuredClone(delivery)
   const { repository, remote, base } = d.settings
@@ -382,13 +443,10 @@ export async function advanceDelivery(
   const head = (branch: string) => branchHead(api, repository, branch)
   let write: 'create' | 'merge' | undefined
   if (
-    observeOnly
-      ? !watchesPull(d)
-      : d.stage === 'blocked' ||
-        d.stage === 'closed' ||
-        d.stage === 'review' ||
-        (d.stage === 'merged' &&
-          (d.observedMerge || (d.mergeReceipt && d.mergeReceipt === d.merged)))
+    d.stage === 'blocked' ||
+    d.stage === 'closed' ||
+    d.stage === 'review' ||
+    (d.stage === 'merged' && (d.observedMerge || (d.mergeReceipt && d.mergeReceipt === d.merged)))
   )
     return d
   const readPull = () => api<Pull>(`${prefix}/pulls/${d.pr}`)
@@ -398,11 +456,6 @@ export async function advanceDelivery(
     return terminal
   }
   try {
-    if (observeOnly) {
-      const { delivery: observed } = await observePullOutcome(source, d, signal, api, now, true)
-      if (observed) await save(observed)
-      return observed ?? d
-    }
     if (d.stage === 'ci' || d.stage === 'merge' || d.stage === 'merged') {
       const terminal = await settle(await readPull())
       if (terminal) return terminal
@@ -555,14 +608,9 @@ export async function advanceDelivery(
     const fresh = await readPull()
     const terminal = await settle(fresh)
     if (terminal) return terminal
-    try {
-      await requireBaseline(api, d, fresh)
-    } catch (error) {
-      if (!(error instanceof Block) || error.cause !== 'stale') throw error
-      const raced = await settle(await readPull())
-      if (raced) return raced
-      throw error
-    }
+    const current = await inspectPullBase(api, d, fresh, readPull, settle)
+    if (current.terminal) return current.terminal
+    if (current.stale) throw current.stale
     d.mergeIntent = true
     try {
       await persist()
@@ -596,15 +644,8 @@ export async function advanceDelivery(
       if (write === 'create') delete d.createIntent
       if (write === 'merge') delete d.mergeIntent
     }
-    const cause = causeOf(error)
-    if (observeOnly && cause === 'github') return d
-    if (observeOnly) delete d.wake
-    if (d.stage !== 'blocked') d.resumeStage = d.stage
-    d.stage = 'blocked'
-    d.cause = cause
-    d.reason =
-      error instanceof Error ? error.message.split('\n')[0].slice(0, 240) : 'Delivery failed'
-    decide(`blocked: ${d.cause}`, d.reason)
-    return persist()
+    const blocked = blockedDelivery(d, causeOf(error), error, now)
+    await save(blocked)
+    return blocked
   }
 }

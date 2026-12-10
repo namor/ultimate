@@ -2,8 +2,8 @@ import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
 import { expect, it, vi } from 'vitest'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import { createLander } from '../lander.ts'
-import { advanceDelivery, deliveryRuntime } from '../advance.ts'
-import { pick } from '../delivery.ts'
+import { advanceDelivery, deliveryRuntime, refreshDelivery } from '../advance.ts'
+import { pick, supersedes } from '../delivery.ts'
 import { SubmissionFailed } from '../api.ts'
 import { deliveryAsk } from '../ask.ts'
 import type { Delivery } from '../delivery.ts'
@@ -14,6 +14,7 @@ vi.mock('../../../lib/git.ts', () => ({ git: vi.fn<typeof git>() }))
 vi.mock('../advance.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../advance.ts')>()),
   advanceDelivery: vi.fn<typeof advanceDelivery>(),
+  refreshDelivery: vi.fn<typeof refreshDelivery>(),
   deliveryRuntime: vi.fn<() => string>(() => 'runtime-B'),
 }))
 
@@ -111,6 +112,7 @@ it('observes a later green attempt on a parked PR without repeating its failure 
   const actual = await vi.importActual<typeof import('../advance.ts')>('../advance.ts')
   let conclusion = 'failure'
   let base = original.baseline
+  let laggedPulls = 0
   const methods = new Set<string>()
   const api: import('../advance.ts').Github = async (path, method = 'GET') => {
     methods.add(method)
@@ -124,7 +126,11 @@ it('observes a later green attempt on a parked PR without repeating its failure 
           ref: original.branch,
           repo: { full_name: settings.repository },
         },
-        base: { sha: base, ref: settings.base, repo: { full_name: settings.repository } },
+        base: {
+          sha: laggedPulls-- > 0 ? original.baseline : base,
+          ref: settings.base,
+          repo: { full_name: settings.repository },
+        },
       } as never
     if (path.endsWith('/protection'))
       return {
@@ -151,18 +157,21 @@ it('observes a later green attempt on a parked PR without repeating its failure 
       return { status: 'ahead', merge_base_commit: { sha: original.baseline } } as never
     throw new Error(`Unexpected GitHub read: ${path}`)
   }
-  vi.mocked(advanceDelivery).mockImplementation(
-    (source, delivery, save, signal, _api, now, observeOnly) =>
-      actual.advanceDelivery(
-        source,
-        { ...delivery, runtime: actual.deliveryRuntime() },
-        (next) => save({ ...next, runtime: delivery.runtime }),
-        signal,
-        api,
-        now,
-        observeOnly,
-      ),
+  vi.mocked(advanceDelivery).mockImplementation((source, delivery, save, signal, _api, now) =>
+    actual.advanceDelivery(
+      source,
+      { ...delivery, runtime: actual.deliveryRuntime() },
+      (next) => save({ ...next, runtime: delivery.runtime }),
+      signal,
+      api,
+      now,
+    ),
   )
+  vi.mocked(refreshDelivery).mockImplementation(async (source, delivery, signal, _api, now) => {
+    const input = { ...delivery, runtime: actual.deliveryRuntime() }
+    const next = await actual.refreshDelivery(source, input, signal, api, now)
+    return next === input ? delivery : { ...next, runtime: delivery.runtime }
+  })
   const step = async (at: number) => {
     await f.schedule(at)
     const next = f.commits.at(-1)
@@ -209,6 +218,7 @@ it('observes a later green attempt on a parked PR without repeating its failure 
     { action: 'merge', by: 'user', at: 83_100_001, candidate: approved.candidate },
   ]
   delete approved.pollAt
+  laggedPulls = 2
   await step(83_100_001)
   expect(f.index.queue[0]).toMatchObject({ id: 'submission', state: 'queued', rebuilds: 1 })
   expect(f.index.queue[0].delivery).toBeUndefined()
@@ -216,6 +226,59 @@ it('observes a later green attempt on a parked PR without repeating its failure 
   expect(f.index.closing).toEqual([expect.objectContaining({ pr: 3 })])
   expect(f.submit).toHaveBeenCalledTimes(1)
   expect([...methods]).toEqual(['GET'])
+})
+
+it('lets a replacement retire an exact parked PR while its observation is in progress', async () => {
+  const f = fixture({
+    settings: {
+      repository: 'example/my-app',
+      remote: 'origin',
+      base: 'main',
+      checks: ['verify'],
+      requiredChecks: ['verify'],
+    },
+    candidate: 'a'.repeat(40),
+    baseline: 'b'.repeat(40),
+    tree: 'c'.repeat(40),
+    branch: 'ultimate-delivery/test',
+    checkedAt: 1,
+    runtime: deliveryRuntime(),
+    risk: 'medium',
+    review: 'fixture',
+    stage: 'blocked',
+    cause: 'check-failed',
+    reason: 'Required GitHub check verify: failure',
+    resumeStage: 'ci',
+    pr: 3,
+    wake: { block: 1, to: 'branch' },
+  })
+  const old = f.index.queue[0]
+  const replacement = {
+    ...old,
+    id: 'replacement',
+    tip: 'd'.repeat(40),
+    delivery: undefined,
+    state: 'queued' as const,
+  }
+  const reading = Promise.withResolvers<void>()
+  const green = Promise.withResolvers<Delivery>()
+  vi.mocked(refreshDelivery).mockImplementation(async () => {
+    reading.resolve()
+    return green.promise
+  })
+  await f.schedule(10)
+  const checkpoint = (
+    f.commits.at(-1) as { checkpoint: { phase: string; id: string; attempt: number } }
+  ).checkpoint
+  const observation = f.run(checkpoint)
+  await reading.promise
+  const replace = supersedes(old, replacement)
+  f.index.queue = replace ? [replacement] : [old, replacement]
+  green.resolve({ ...old.delivery!, stage: 'merge' })
+  await observation
+  expect(replace).toBe(true)
+  expect(f.index.queue.map((item) => item.id)).toEqual(['replacement'])
+  expect(f.submit).not.toHaveBeenCalled()
 })
 
 it('parks through the scheduler, so an approval committed after its snapshot is picked up next', async () => {
