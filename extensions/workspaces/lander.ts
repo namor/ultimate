@@ -41,8 +41,9 @@ import {
   standingAsk,
   spent,
   waits,
+  watchesPull,
 } from './delivery.ts'
-import { advanceDelivery, closePull, deliveryRuntime, github } from './advance.ts'
+import { advanceDelivery, closePull, deliveryRuntime, github, refreshDelivery } from './advance.ts'
 import { readCandidateChanges } from './candidate-changes.ts'
 import type { Delivery } from './delivery.ts'
 import { addCheckout, treePath } from './tree.ts'
@@ -52,6 +53,7 @@ import { LanderReportEntry } from './refs.ts'
 
 const recentSubmitCardOutcomeLimit = 50
 const maxCloseTries = 3
+const parkedPollMs = 5 * 60_000
 
 export function pruneLanderResults(index: Pick<WorkspaceIndex, 'results' | 'instructionFloor'>) {
   for (const old of Object.keys(index.results).slice(0, -recentSubmitCardOutcomeLimit)) {
@@ -465,7 +467,14 @@ type UnderwayReportPhase = {
 
 type State =
   | { phase: 'next' }
-  | { phase: 'land'; id: string; attempt: number; pushRetried?: boolean; runtimeOnly?: true }
+  | {
+      phase: 'land'
+      id: string
+      attempt: number
+      pushRetried?: boolean
+      runtimeOnly?: true
+      observeOnly?: true
+    }
   | UnderwayReportPhase
   | CommittedDeliveryDecision
   | { phase: 'card-failed'; error: string }
@@ -600,7 +609,9 @@ export async function reportBlocked(
         ? `Its branch already had ${BRANCH_WAKES} repair attempts; decide for it: recheck, stop, or ask the user.`
         : delivery.cause === 'runtime'
           ? 'Resubmit this delivery with fresh local verification.'
-          : 'Diagnose and repair it: recheck or stop it, or resubmit a repaired candidate.'
+          : delivery.pr
+            ? 'Refresh the exact PR with workspaces/reconcile before diagnosis or another status report. If the check is still red, inspect its latest log before deciding whether to repair, recheck or stop.'
+            : 'Diagnose and repair it: recheck or stop it, or resubmit a repaired candidate.'
   const card = {
     kind: LanderReportEntry.kind,
     data: {
@@ -752,14 +763,26 @@ export function createLander(
             const wait = waits(d)?.on
             return wait === 'publish' || wait === 'merge'
           })
-          const choice =
+          const ready =
             outdated >= 0
               ? { ready: outdated }
-              : pick(index.queue, runtime.now(), (item) => item.source === source)
+              : pick(index.queue, env.now, (item) => item.source === source)
+          const watched = (item: QueueEntry) =>
+            item.source === source && item.delivery && watchesPull(item.delivery)
+          const observe =
+            ready && 'ready' in ready
+              ? -1
+              : index.queue.findIndex(
+                  (item) => watched(item) && (item.delivery?.pollAt ?? 0) <= env.now,
+                )
+          const choice = observe >= 0 ? { ready: observe } : ready
           const pending =
             !asked ||
             index.closing?.some((item) => item.source === source) ||
-            mine.some((item) => needsSlot(index.queue, item) || standingAskOwed(index, item, env))
+            mine.some(
+              (item) =>
+                watched(item) || needsSlot(index.queue, item) || standingAskOwed(index, item, env),
+            )
           if (!choice && pending)
             return {
               status: 'sleeping',
@@ -773,9 +796,11 @@ export function createLander(
           if ('until' in choice)
             return { status: 'sleeping', until: choice.until, checkpoint: { phase: 'next' } }
           const entry = index.queue[choice.ready]
-          entry.state = 'landing'
-          if (!entry.delivery) await log(tx, runtime.conversationId, entry, { step: 'started' })
-          else if (outdated < 0) entry.delivery.slot = true
+          if (observe < 0) {
+            entry.state = 'landing'
+            if (!entry.delivery) await log(tx, runtime.conversationId, entry, { step: 'started' })
+            else if (outdated < 0) entry.delivery.slot = true
+          }
           return {
             status: 'running',
             checkpoint: {
@@ -783,17 +808,19 @@ export function createLander(
               id: entry.id,
               attempt: 1,
               ...(outdated >= 0 ? { runtimeOnly: true } : {}),
+              ...(observe >= 0 ? { observeOnly: true } : {}),
             },
           }
         }, context)
       },
       land: async (task, runtime, context) => {
-        const { id, attempt, pushRetried, runtimeOnly } = task.state.checkpoint
+        const { id, attempt, pushRetried, runtimeOnly, observeOnly } = task.state.checkpoint
         const { signal } = runtime
         const index = (await runtime.snapshot(Workspaces, ROOT_CONVERSATION_ID, context))!
         const entry = index.queue.find((item) => item.id === id)
         if (
           !entry ||
+          (observeOnly && (!entry.delivery || !watchesPull(entry.delivery))) ||
           (runtimeOnly && (!entry.delivery || entry.delivery.runtime === deliveryRuntime()))
         )
           return runtime.commit(
@@ -1025,6 +1052,33 @@ export function createLander(
             const previous = entry.delivery
             if (target !== previous.settings.base)
               throw new Error('Delivery PR base differs from the local target')
+            if (observeOnly) {
+              const observed = await refreshDelivery(
+                source,
+                previous,
+                signal,
+                undefined,
+                runtime.now(),
+              )
+              await runtime.commit(async (tx) => {
+                const draft = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
+                const saved = draft.queue.find((item) => item.id === id)
+                if (
+                  saved?.at !== entry.at ||
+                  JSON.stringify(saved.delivery) !== JSON.stringify(previous)
+                )
+                  return
+                saved.delivery = { ...observed, pollAt: runtime.now() + parkedPollMs }
+                park(saved)
+                if (observed !== previous) {
+                  saved.step = `delivery: ${observed.reason ?? observed.stage}`
+                  await log(tx, runtime.conversationId, saved, { step: saved.step })
+                }
+              }, context)
+              if (observed.stage === 'blocked' && !observed.wake)
+                await reportBlocked(host, Workspaces, id, context)
+              return next()
+            }
             const save = (delivery: NonNullable<QueueEntry['delivery']>) =>
               runtime.commit(async (tx) => {
                 const draft = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
@@ -1056,7 +1110,7 @@ export function createLander(
                 } = delivery
                 saved.delivery = {
                   ...rest,
-                  pollAt: runtime.now() + POLL_MS,
+                  pollAt: runtime.now() + (watchesPull(delivery) ? parkedPollMs : POLL_MS),
                   ...(current?.slot ? { slot: true } : {}),
                   ...(current?.asked ? { asked: current.asked } : {}),
                   ...(current?.publishApproved ? { publishApproved: true } : {}),
@@ -1066,7 +1120,14 @@ export function createLander(
                 if (waits(saved.delivery)) park(saved)
                 else saved.state = 'landing'
               }, context)
-            const delivery = await advanceDelivery(source, previous, save, signal)
+            const delivery = await advanceDelivery(
+              source,
+              previous,
+              save,
+              signal,
+              undefined,
+              runtime.now(),
+            )
             if (delivery.stage === previous.stage && delivery.reason === previous.reason)
               await runtime.commit(async (tx) => {
                 const saved = (await tx.doc(Workspaces, ROOT_CONVERSATION_ID)).queue.find(
@@ -1078,7 +1139,7 @@ export function createLander(
               await step(
                 delivery.stage === 'blocked'
                   ? `delivery blocked: ${delivery.reason}`
-                  : `delivery: ${delivery.stage}`,
+                  : `delivery: ${delivery.reason ?? delivery.stage}`,
               )
             if (delivery.stage === 'closed')
               return commitLandingOutcome(`was not landed: ${delivery.reason}`, {
@@ -1455,7 +1516,7 @@ export function createLander(
           }, context)
           return await landedReport(settings, landed, integrated)
         } catch (error) {
-          if (signal.aborted) throw error
+          if (signal.aborted || observeOnly) throw error
           if (entry.delivery) {
             await runtime.commit(async (tx) => {
               const saved = (await tx.doc(Workspaces, ROOT_CONVERSATION_ID)).queue.find(

@@ -378,9 +378,18 @@ export function workspaces(host: Host) {
         ))
     )
       throw new Error('Only a retained result with a matching stop decision can be corrected')
-    const observed = await observePullOutcome(prior.source, prior.delivery, signal)
-    if (!observed)
+    const { delivery: observed, evidence } = await observePullOutcome(
+      prior.source,
+      prior.delivery,
+      signal,
+      undefined,
+      undefined,
+      !!prior.queued,
+    )
+    if (!observed) {
+      if (evidence) return { status: 'unchanged' as const, evidence }
       throw new Error(`Delivery PR #${prior.delivery.pr} is still open; no outcome to reconcile`)
+    }
     if (prior.retained && observed.stage === 'closed') return { status: 'closed' as const }
     const status = await serializeSourceWrites(prior.source, async () => {
       signal.throwIfAborted()
@@ -466,7 +475,7 @@ export function workspaces(host: Host) {
       await resume(context)
       host.harness().resume()
     }
-    return { status }
+    return { status, ...(evidence ? { evidence } : {}) }
   }
   const get = async (id: ConversationId, context: Context) =>
     (await host.harness().snapshot(Workspaces, ROOT_CONVERSATION_ID, context))?.items[String(id)]

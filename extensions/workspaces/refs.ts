@@ -44,10 +44,17 @@ export const DeliveryAction = actionRef<
   { ok: true }
 >('workspaces', 'delivery')
 
-/** Observe the exact delivery PR, without authorizing writes. Queue a terminal outcome, or correct a retained stop. */
+/** Refresh an exact parked PR or reconcile its terminal outcome. This does not grant approval or rerun CI. */
 export const ReconcileAction = actionRef<
   { id: string; candidate: string; tree: string },
-  { status: 'queued' | 'landed' | 'closed' }
+  {
+    status: 'unchanged' | 'queued' | 'landed' | 'closed'
+    evidence?: {
+      base: string
+      passed: boolean
+      checks: { name: string; status: string; conclusion: string | null; url?: string | null }[]
+    }
+  }
 >('workspaces', 'reconcile')
 
 /**
