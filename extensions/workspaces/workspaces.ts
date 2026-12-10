@@ -44,7 +44,7 @@ import {
 } from './lander.ts'
 import { observePullOutcome } from './advance.ts'
 import { deliverySettings } from './delivery-settings.ts'
-import { supersedes, watchesPull } from './delivery.ts'
+import { supersedes } from './delivery.ts'
 import { continuationTask, follow, resolveContinuations } from './continuation.ts'
 import type { DeliveryRisk } from './delivery.ts'
 import type { PullRequestCopy } from './pull-request.ts'
@@ -376,14 +376,13 @@ export function workspaces(host: Host) {
         ))
     )
       throw new Error('Only a retained result with a matching stop decision can be corrected')
-    const refreshOpen = !!prior.queued && watchesPull(prior.delivery)
     const { delivery: observed, evidence } = await observePullOutcome(
       prior.source,
       prior.delivery,
       signal,
       undefined,
       undefined,
-      refreshOpen,
+      !!prior.queued,
     )
     if (!observed) {
       if (evidence) return { status: 'unchanged' as const, evidence }
