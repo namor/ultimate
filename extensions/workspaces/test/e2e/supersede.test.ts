@@ -306,6 +306,7 @@ it.each(['parked', 'stopped'] as const)(
       stage: 'merge',
       pr: 7,
       url,
+      ...(kind === 'parked' ? { stage: 'blocked', resumeStage: 'ci', cause: 'check-failed' } : {}),
     }
     if (kind === 'stopped') {
       delivery.approvals = [{ action: 'stop', by: 'user', candidate, at: 2 }]
@@ -338,15 +339,17 @@ it.each(['parked', 'stopped'] as const)(
     const requests: string[] = []
     let remoteTip = baseline
     let reportedMerge = merged
+    let open = kind === 'parked'
+    let conclusion = open ? 'failure' : 'success'
     const api: advance.Github = async (path, method = 'GET') => {
       expect(method).toBe('GET')
       requests.push(path)
       if (path === `repos/${repository}/pulls/7`)
         return {
           number: 7,
-          state: 'closed',
-          merged: true,
-          merge_commit_sha: reportedMerge,
+          state: open ? 'open' : 'closed',
+          merged: !open,
+          merge_commit_sha: open ? null : reportedMerge,
           head: { sha: candidate, ref: branch, repo },
           base: { ref: 'main', sha: baseline, repo },
         } as never
@@ -364,18 +367,21 @@ it.each(['parked', 'stopped'] as const)(
               name: 'verify',
               head_sha: candidate,
               status: 'completed',
-              conclusion: 'success',
+              conclusion,
               app: { id: 1, slug: 'github-actions' },
             },
           ],
         } as never
+      if (path === `repos/${repository}/git/matching-refs/heads/main`)
+        return [{ ref: 'refs/heads/main', object: { type: 'commit', sha: remoteTip } }] as never
       if (path === `repos/${repository}/git/ref/heads/main`)
         return { ref: 'refs/heads/main', object: { type: 'commit', sha: remoteTip } } as never
       throw new Error(`Unexpected ${path}`)
     }
     const observe = advance.observePullOutcome
-    vi.spyOn(advance, 'observePullOutcome').mockImplementation((source, saved, signal) =>
-      observe(source, saved, signal, api),
+    vi.spyOn(advance, 'observePullOutcome').mockImplementation(
+      (source, saved, signal, _api, now, refreshOpen) =>
+        observe(source, saved, signal, api, now, refreshOpen),
     )
     const reconcile = () =>
       actions.reconcile({ id: submission, candidate, tree }, {
@@ -386,6 +392,28 @@ it.each(['parked', 'stopped'] as const)(
       } as never)
     const snapshot = async () =>
       (await harness.snapshot(Workspaces, ROOT_CONVERSATION_ID, context))!
+    const refreshParked = async () => {
+      const parked = await snapshot()
+      await expect(reconcile()).resolves.toMatchObject({
+        status: 'unchanged',
+        evidence: {
+          base: baseline,
+          passed: false,
+          checks: [{ name: 'verify', conclusion: 'failure' }],
+        },
+      })
+      expect(await snapshot()).toEqual(parked)
+      conclusion = 'success'
+      await expect(reconcile()).resolves.toMatchObject({
+        status: 'queued',
+        evidence: { base: baseline, passed: true },
+      })
+      const refreshed = (await snapshot()).queue[0].delivery!
+      expect(refreshed.stage).toBe('merge')
+      expect(refreshed.mergeApproved).toBeUndefined()
+      open = false
+    }
+    if (kind === 'parked') await refreshParked()
     const before = await snapshot()
     await expect(reconcile()).rejects.toThrow('GitHub target does not contain')
     expect(await snapshot()).toEqual(before)

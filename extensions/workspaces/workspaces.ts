@@ -44,7 +44,7 @@ import {
 } from './lander.ts'
 import { observePullOutcome } from './advance.ts'
 import { deliverySettings } from './delivery-settings.ts'
-import { supersedes } from './delivery.ts'
+import { supersedes, watchesPull } from './delivery.ts'
 import { continuationTask, follow, resolveContinuations } from './continuation.ts'
 import type { DeliveryRisk } from './delivery.ts'
 import type { PullRequestCopy } from './pull-request.ts'
@@ -376,9 +376,19 @@ export function workspaces(host: Host) {
         ))
     )
       throw new Error('Only a retained result with a matching stop decision can be corrected')
-    const observed = await observePullOutcome(prior.source, prior.delivery, signal)
-    if (!observed)
+    const refreshOpen = !!prior.queued && watchesPull(prior.delivery)
+    const { delivery: observed, evidence } = await observePullOutcome(
+      prior.source,
+      prior.delivery,
+      signal,
+      undefined,
+      undefined,
+      refreshOpen,
+    )
+    if (!observed) {
+      if (evidence) return { status: 'unchanged' as const, evidence }
       throw new Error(`Delivery PR #${prior.delivery.pr} is still open; no outcome to reconcile`)
+    }
     if (prior.retained && observed.stage === 'closed') return { status: 'closed' as const }
     const status = await serializeSourceWrites(prior.source, async () => {
       signal.throwIfAborted()
@@ -464,7 +474,7 @@ export function workspaces(host: Host) {
       await resume(context)
       host.harness().resume()
     }
-    return { status }
+    return { status, ...(evidence ? { evidence } : {}) }
   }
   const get = async (id: ConversationId, context: Context) =>
     (await host.harness().snapshot(Workspaces, ROOT_CONVERSATION_ID, context))?.items[String(id)]

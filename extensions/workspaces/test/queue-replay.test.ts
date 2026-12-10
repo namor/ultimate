@@ -238,7 +238,8 @@ async function replay(s: Scenario, mode: 'OLD' | 'NEW', mergeIntent = false) {
       finish(p)
       return { merged: true, sha: main } as never
     }
-    if (p && path.endsWith(`/pulls/${p.number}`)) return p as never
+    if (p && path.endsWith(`/pulls/${p.number}`))
+      return { ...p, base: { ...p.base, sha: p.state === 'open' ? main : p.base.sha } } as never
     if (path.endsWith('/protection')) return protection as never
     const sha = /\/commits\/([^/]+)\/check-runs/.exec(path)?.[1] ?? query.get('head_sha')
     const timeline = sha ? runs.get(sha)?.at(-1) : undefined

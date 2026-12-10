@@ -1,7 +1,7 @@
 import { exec } from '../../lib/exec.ts'
 import { git } from '../../lib/git.ts'
-import { CI_LIMIT_MS, MAX_RERUNS, waits } from './delivery.ts'
-import type { Cause, Delivery, Stage } from './delivery.ts'
+import { CI_LIMIT_MS, MAX_RERUNS, waits, watchesPull } from './delivery.ts'
+import type { Cause, Delivery } from './delivery.ts'
 import { pullRequestText } from './pull-request.ts'
 
 export const deliveryRuntime = () => `${process.version}/${process.platform}/${process.arch}`
@@ -141,6 +141,35 @@ export function checksPassed(delivery: Delivery, protection: Protection, checks:
 const fullSha = (sha: unknown): sha is string =>
   typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha)
 
+async function branchHead(api: Github, repository: string, branch: string) {
+  const path = branch.split('/').map(encodeURIComponent).join('/')
+  const refs = await api<{ ref: string; object: { type: string; sha: string } }[]>(
+    `repos/${repository}/git/matching-refs/heads/${path}`,
+  )
+  const found = refs.find((item) => item.ref === `refs/heads/${branch}`)
+  if (!found) return undefined
+  if (found.object.type !== 'commit' || !fullSha(found.object.sha))
+    throw new Block('safety', `Cannot establish the current ${branch} commit`)
+  return found.object.sha
+}
+
+async function requireBaseline(api: Github, d: Delivery, pull?: Pull) {
+  const { repository, base } = d.settings
+  const target = await branchHead(api, repository, base)
+  if (!target) throw new Block('safety', `Cannot establish the current ${base} ref`)
+  if (pull && pull.base.sha !== target)
+    throw new Block('safety', 'The fresh PR base commit differs from the current target ref')
+  if (target === d.baseline) return
+  if (d.publishIntent && !d.published)
+    throw new Block('uncertain-write', `${base} changed while publication was unconfirmed`)
+  const comparison = await api<{ status: string; merge_base_commit: { sha: string } }>(
+    `repos/${repository}/compare/${d.baseline}...${target}?per_page=1`,
+  )
+  if (comparison.status !== 'ahead' || comparison.merge_base_commit.sha !== d.baseline)
+    throw new Block('safety', `${base} is no longer a descendant of the verified base`)
+  throw new Block('stale', `${base} moved to ${target.slice(0, 7)} since the candidate was built`)
+}
+
 async function readChecks(api: Github, d: Delivery) {
   const { repository, base } = d.settings
   const protection = await api<Protection>(
@@ -164,11 +193,67 @@ export async function observePullOutcome(
   signal: AbortSignal,
   api = github(source, signal),
   now = Date.now(),
+  refreshOpen = false,
 ) {
   if (!delivery.pr || !Number.isSafeInteger(delivery.pr) || delivery.pr < 1)
     throw new Block('safety', 'No exact recorded delivery PR to reconcile')
-  const pull = await api<Pull>(`repos/${delivery.settings.repository}/pulls/${delivery.pr}`)
-  return terminalPull(source, delivery, pull, signal, api, now)
+  const readPull = () => api<Pull>(`repos/${delivery.settings.repository}/pulls/${delivery.pr}`)
+  const pull = await readPull()
+  const terminal = await terminalPull(source, delivery, pull, signal, api, now)
+  if (terminal || !refreshOpen || !watchesPull(delivery)) return { delivery: terminal }
+  if (delivery.runtime !== deliveryRuntime())
+    throw new Block('runtime', 'Verification runtime changed; verify a new delivery')
+  if (!fullSha(pull.base.sha)) throw new Block('safety', 'GitHub did not report an exact PR base')
+  const { protection, checks } = await readChecks(api, delivery)
+  const passed = checksPassed(delivery, protection, checks)
+  const evidence = {
+    base: pull.base.sha,
+    passed,
+    checks: checks
+      .filter(
+        (c) =>
+          c.head_sha === delivery.candidate && delivery.settings.requiredChecks.includes(c.name),
+      )
+      .map((c) => ({
+        name: c.name,
+        status: c.status,
+        conclusion: c.conclusion,
+        url: c.details_url,
+      })),
+  }
+  if (!passed && delivery.stage === 'blocked') return { evidence }
+  let reason: string | undefined
+  if (passed) {
+    try {
+      await requireBaseline(api, delivery, pull)
+    } catch (error) {
+      if (!(error instanceof Block) || error.cause !== 'stale') throw error
+      const raced = await terminalPull(source, delivery, await readPull(), signal, api, now)
+      if (raced) return { delivery: raced }
+      reason =
+        delivery.risk !== 'low' && !delivery.mergeApproved
+          ? `${error.message}. After merge approval, the lander rebuilds instead of merging this candidate.`
+          : `${error.message}. The lander rebuilds instead of merging this candidate.`
+    }
+    if (delivery.stage === 'merge' && delivery.reason === reason) return { evidence }
+  }
+  const next: Delivery = { ...delivery, stage: passed ? 'merge' : 'ci', since: now }
+  delete next.cause
+  delete next.reason
+  delete next.resumeStage
+  delete next.wake
+  if (reason) next.reason = reason
+  next.decisions = [
+    ...(delivery.decisions ?? []).slice(-19),
+    {
+      at: now,
+      what: passed
+        ? 'required checks passed on the exact candidate'
+        : 'required checks no longer pass',
+      ...(reason ? { why: reason } : {}),
+    },
+  ]
+  return { delivery: next, evidence }
 }
 
 async function terminalPull(
@@ -281,6 +366,7 @@ export async function advanceDelivery(
   signal: AbortSignal,
   api: Github = github(source, signal),
   now = Date.now(),
+  observeOnly = false,
 ) {
   const d = structuredClone(delivery)
   const { repository, remote, base } = d.settings
@@ -293,36 +379,16 @@ export async function advanceDelivery(
     await save(d)
     return d
   }
-  const head = async (branch: string) => {
-    const path = branch.split('/').map(encodeURIComponent).join('/')
-    const refs = await api<{ ref: string; object: { type: string; sha: string } }[]>(
-      `${prefix}/git/matching-refs/heads/${path}`,
-    )
-    const found = refs.find((item) => item.ref === `refs/heads/${branch}`)
-    if (!found) return undefined
-    if (found.object.type !== 'commit' || !found.object.sha)
-      throw new Block('safety', `Cannot establish the current ${branch} commit`)
-    return found.object.sha
-  }
-  const requireBaseline = async () => {
-    const target = await head(base)
-    if (!target) throw new Block('safety', `Cannot establish the current ${base} ref`)
-    if (target === d.baseline) return
-    if (d.publishIntent && !d.published)
-      throw new Block('uncertain-write', `${base} changed while publication was unconfirmed`)
-    const comparison = await api<{ status: string; merge_base_commit: { sha: string } }>(
-      `${prefix}/compare/${d.baseline}...${target}?per_page=1`,
-    )
-    if (comparison.status !== 'ahead' || comparison.merge_base_commit.sha !== d.baseline)
-      throw new Block('safety', `${base} is no longer a descendant of the verified base`)
-    throw new Block('stale', `${base} moved to ${target.slice(0, 7)} since the candidate was built`)
-  }
+  const head = (branch: string) => branchHead(api, repository, branch)
   let write: 'create' | 'merge' | undefined
   if (
-    d.stage === 'blocked' ||
-    d.stage === 'closed' ||
-    d.stage === 'review' ||
-    (d.stage === 'merged' && (d.observedMerge || (d.mergeReceipt && d.mergeReceipt === d.merged)))
+    observeOnly
+      ? !watchesPull(d)
+      : d.stage === 'blocked' ||
+        d.stage === 'closed' ||
+        d.stage === 'review' ||
+        (d.stage === 'merged' &&
+          (d.observedMerge || (d.mergeReceipt && d.mergeReceipt === d.merged)))
   )
     return d
   const readPull = () => api<Pull>(`${prefix}/pulls/${d.pr}`)
@@ -332,6 +398,11 @@ export async function advanceDelivery(
     return terminal
   }
   try {
+    if (observeOnly) {
+      const { delivery: observed } = await observePullOutcome(source, d, signal, api, now, true)
+      if (observed) await save(observed)
+      return observed ?? d
+    }
     if (d.stage === 'ci' || d.stage === 'merge' || d.stage === 'merged') {
       const terminal = await settle(await readPull())
       if (terminal) return terminal
@@ -356,7 +427,7 @@ export async function advanceDelivery(
       if (existing && existing !== d.candidate)
         throw new Block('safety', 'Delivery branch collision; refusing to overwrite it')
       if (!existing) {
-        await requireBaseline()
+        await requireBaseline(api, d)
         if (!d.publishIntent) {
           d.publishIntent = true
           try {
@@ -394,7 +465,7 @@ export async function advanceDelivery(
         if (d.risk === 'high' && !d.publishIntent) {
           if ((await head(d.branch)) !== d.candidate)
             throw new Block('safety', 'Delivery branch no longer matches the approved candidate')
-          await requireBaseline()
+          await requireBaseline(api, d)
         }
         d.createIntent = true
         try {
@@ -485,15 +556,13 @@ export async function advanceDelivery(
     const terminal = await settle(fresh)
     if (terminal) return terminal
     try {
-      await requireBaseline()
+      await requireBaseline(api, d, fresh)
     } catch (error) {
       if (!(error instanceof Block) || error.cause !== 'stale') throw error
       const raced = await settle(await readPull())
       if (raced) return raced
       throw error
     }
-    if (fresh.base.sha !== d.baseline)
-      throw new Block('safety', 'The fresh PR base commit differs from the verified baseline')
     d.mergeIntent = true
     try {
       await persist()
@@ -527,9 +596,12 @@ export async function advanceDelivery(
       if (write === 'create') delete d.createIntent
       if (write === 'merge') delete d.mergeIntent
     }
-    d.resumeStage = d.stage as Exclude<Stage, 'blocked'>
+    const cause = causeOf(error)
+    if (observeOnly && cause === 'github') return d
+    if (observeOnly) delete d.wake
+    if (d.stage !== 'blocked') d.resumeStage = d.stage
     d.stage = 'blocked'
-    d.cause = causeOf(error)
+    d.cause = cause
     d.reason =
       error instanceof Error ? error.message.split('\n')[0].slice(0, 240) : 'Delivery failed'
     decide(`blocked: ${d.cause}`, d.reason)
